@@ -2,7 +2,8 @@
 
 What binform does not recover, and the heuristics it applies deliberately.
 Each statement is about the current code; fixture names refer to files in
-`testdata/`, whose notes describe the idioms in more detail.
+`testdata/` or, for the malware, the test corpus (see
+`testdata/README.md`), whose notes describe the idioms in more detail.
 
 Where a choice could go either way, binform chooses so that the functions
 and blocks it reports agree with what a recursive-descent disassembler

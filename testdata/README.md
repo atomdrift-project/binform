@@ -1,9 +1,24 @@
 # testdata
 
-Real binaries for the fixture tests in `src/tests/fixtures.rs`. Many are
-malware. Each is stored zstd-compressed (`NAME.zst`) and is only ever
-parsed: treat every file here as hostile, and never decompress one to run
-it.
+Real binaries for the fixture tests in `src/tests/fixtures.rs`. Each is
+stored zstd-compressed (`NAME.zst`) and is only ever parsed: treat every
+file here as hostile, and never decompress one to run it.
+
+## Malware fixtures
+
+The fixtures that are malware (the `bot-*` files, `wince-mips.exe`,
+`winnt-ppc.exe` and `chained-fixups-ios-arm64`) are not in this repository.
+They live, laid out as here, in the `binform/` directory of the separate
+test corpus. The tests look for a fixture in `testdata/` first, then in
+`$HOSTILE_CORPUS/binform/`; `HOSTILE_CORPUS` defaults to `../hostile-corpus`, a
+checkout beside this one:
+
+    HOSTILE_CORPUS=/path/to/hostile-corpus cargo test
+
+A test whose fixture is in neither place prints `skipping TEST: ...` to
+stderr and passes, so a checkout without the corpus still passes, without
+the coverage those fixtures give. Blessing rewrites each golden beside its
+fixture, in the corpus for these.
 
 For each fixture `NAME`:
 
@@ -37,7 +52,9 @@ have to hold.
 ## Adding a fixture
 
 1. Compress the binary into this directory: `zstd -19 NAME -o
-   testdata/NAME.zst`.
+   testdata/NAME.zst`. A malware fixture goes into the corpus instead
+   (`$HOSTILE_CORPUS/binform/NAME.zst`), and so do the files the next steps
+   write beside it.
 2. Write the reference listing. With rizin 0.8.2 on `PATH` (or named by
    `--rizin`), run:
 

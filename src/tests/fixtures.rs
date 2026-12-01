@@ -1,5 +1,5 @@
-//! Recovery on real binaries. Each fixture in `testdata/` is a compressed
-//! binary (`NAME.zst`), where it came from (`NAME.md`), what rizin found in
+//! Recovery on real binaries. Each fixture, in `testdata/` or, for
+//! malware, the test corpus ([`fixture_path`]), is a compressed binary (`NAME.zst`), where it came from (`NAME.md`), what rizin found in
 //! it (`NAME.rizin.json.zst`, written by `binform-ab --save`), and what
 //! binform finds (`NAME.golden`): one line per function, with rizin's
 //! blocks and complexity beside binform's, and every function only rizin
@@ -15,9 +15,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::Path;
 
-use super::Recovery;
+use super::{Recovery, fixture_path};
 use crate::{Binary, Found, RefKind};
 
 /// What rizin found at one entry.
@@ -111,31 +111,25 @@ impl Outcome<'_> {
     }
 }
 
-fn testdata(file: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata")
-        .join(file)
-}
-
-fn read_zst(file: &str) -> Vec<u8> {
-    let path = testdata(file);
-    let compressed = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+fn read_zst(path: &Path) -> Vec<u8> {
+    let compressed = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     zstd::decode_all(&compressed[..]).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-fn rizin(name: &str) -> BTreeMap<u64, Theirs> {
-    let text = read_zst(&format!("{name}.rizin.json.zst"));
+/// The rizin listing at `path`.
+fn rizin(path: &Path) -> BTreeMap<u64, Theirs> {
+    let file = path.display();
     let value: serde_json::Value =
-        serde_json::from_slice(&text).unwrap_or_else(|e| panic!("{name}.rizin.json.zst: {e}"));
+        serde_json::from_slice(&read_zst(path)).unwrap_or_else(|e| panic!("{file}: {e}"));
     let rows = value["functions"]
         .as_array()
-        .unwrap_or_else(|| panic!("{name}.rizin.json.zst: no function list"));
+        .unwrap_or_else(|| panic!("{file}: no function list"));
     rows.iter()
         .map(|row| {
             let field = |i: usize| {
                 row.get(i)
                     .and_then(serde_json::Value::as_u64)
-                    .unwrap_or_else(|| panic!("{name}.rizin.json.zst: bad row {row}"))
+                    .unwrap_or_else(|| panic!("{file}: bad row {row}"))
             };
             let name = row.get(1).and_then(serde_json::Value::as_str);
             (
@@ -227,9 +221,13 @@ fn check(name: &str, claims: impl Fn(&Outcome<'_>)) {
     check_image(name, |bytes| bytes, claims);
 }
 
-/// [`check`], of the image `image_of` finds in the fixture's bytes.
+/// [`check`], of the image `image_of` finds in the fixture's bytes. The
+/// fixture's listing and golden sit beside it; a missing fixture skips.
 fn check_image(name: &str, image_of: fn(&[u8]) -> &[u8], claims: impl Fn(&Outcome<'_>)) {
-    let bytes = read_zst(&format!("{name}.zst"));
+    let Some(path) = fixture_path(&format!("{name}.zst")) else {
+        return;
+    };
+    let bytes = read_zst(&path);
     let image = crate::parse(image_of(&bytes)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let mut recovery = super::recover(&image);
     // Thumb entries carry their mode in bit 0; rizin's are even.
@@ -241,11 +239,11 @@ fn check_image(name: &str, image_of: fn(&[u8]) -> &[u8], claims: impl Fn(&Outcom
     let outcome = Outcome {
         image,
         recovery,
-        rizin: rizin(name),
+        rizin: rizin(&path.with_file_name(format!("{name}.rizin.json.zst"))),
     };
     assert!(!outcome.recovery.truncated, "{name}: recovery hit a limit");
     let actual = golden(&outcome);
-    let path = testdata(&format!("{name}.golden"));
+    let path = path.with_file_name(format!("{name}.golden"));
     if std::env::var_os("BINFORM_BLESS").is_some() {
         std::fs::write(&path, &actual).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     } else {
@@ -1423,7 +1421,9 @@ fn pe_armnt() {
 #[test]
 fn layout_tables() {
     let parsed = |name: &str| {
-        let bytes = read_zst(&format!("{name}.zst"));
+        let path = fixture_path(&format!("{name}.zst"))
+            .unwrap_or_else(|| panic!("{name}: missing from testdata/"));
+        let bytes = read_zst(&path);
         let bin = crate::parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         (
             bin.format,

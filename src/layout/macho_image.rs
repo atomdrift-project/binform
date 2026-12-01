@@ -387,12 +387,12 @@ mod tests {
     /// names: the table read right, on a real file.
     #[test]
     fn chained_fixup_imports_agree_with_the_symbol_table() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/testdata/chained-fixups-ios-arm64.zst"
-        );
-        let compressed = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
-        let bytes = zstd::decode_all(&compressed[..]).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let Some(path) = crate::tests::fixture_path("chained-fixups-ios-arm64.zst") else {
+            return;
+        };
+        let compressed = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let bytes =
+            zstd::decode_all(&compressed[..]).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let image = macho::parse(&bytes).unwrap_or_else(|e| panic!("{e}"));
         assert!(image.binds.is_empty() && image.chained_fixups.is_some());
         let bound: HashMap<String, i64> =

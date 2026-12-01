@@ -794,9 +794,9 @@ fn walks_run_on_into_code_no_function_decoded() {
 
 /// The calls of a fixture, recovered as a consumer would.
 fn fixture(name: &str, check: impl Fn(&Binary<'_>, &[Call])) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata")
-        .join(format!("{name}.zst"));
+    let Some(path) = crate::tests::fixture_path(&format!("{name}.zst")) else {
+        return;
+    };
     let compressed = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let bytes =
         zstd::decode_all(&compressed[..]).unwrap_or_else(|e| panic!("{}: {e}", path.display()));

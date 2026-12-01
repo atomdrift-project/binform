@@ -19,8 +19,10 @@ runs the fuzz targets in `fuzz/` for a few minutes each.
 
 ## Fixtures
 
-`testdata/` holds real binaries, zstd-compressed; many are malware. Never
-run them: the tests only parse them. Most have a `.golden` file of what
+`testdata/` holds real binaries, zstd-compressed. The malware fixtures are
+kept out of the repository, in a separate test corpus (`$HOSTILE_CORPUS`,
+by default `../hostile-corpus`); without it their tests skip. Never run any
+fixture: the tests only parse them. Most have a `.golden` file of what
 binform recovers and a frozen rizin listing it is checked against; see
 [testdata/README.md](testdata/README.md).
 

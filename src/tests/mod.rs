@@ -5,6 +5,8 @@
 mod fixtures;
 mod synthetic;
 
+use std::path::{Path, PathBuf};
+
 use crate::functions::Detail;
 use crate::{Binary, Dest, Found, Limits, Ref};
 
@@ -79,4 +81,28 @@ pub(crate) fn recover(bin: &Binary<'_>) -> Recovery {
         unresolved: all.unresolved,
         truncated: all.truncated,
     }
+}
+
+/// Where fixture `file` is: in `testdata/`, which holds the benign
+/// fixtures, or in the test corpus, which holds the malware:
+/// `$HOSTILE_CORPUS/binform/`, by default `../hostile-corpus/binform/` beside this
+/// checkout. When it is in neither, says the calling test is skipped and
+/// returns `None`, so a checkout without the corpus still passes.
+pub(crate) fn fixture_path(file: &str) -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let corpus = std::env::var_os("HOSTILE_CORPUS")
+        .map_or_else(|| root.join("../hostile-corpus"), PathBuf::from)
+        .join("binform");
+    let found = [root.join("testdata"), corpus.clone()]
+        .into_iter()
+        .map(|dir| dir.join(file))
+        .find(|path| path.is_file());
+    if found.is_none() {
+        eprintln!(
+            "skipping {}: {file} not found in testdata/ or {} (set HOSTILE_CORPUS)",
+            std::thread::current().name().unwrap_or("test"),
+            corpus.display()
+        );
+    }
+    found
 }
