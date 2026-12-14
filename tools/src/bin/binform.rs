@@ -124,6 +124,9 @@ fn calls(path: &str) -> Report {
         .map(|c| {
             let (kind, number, name) = match c.target {
                 Target::Syscall(n) => ("syscall", n, n.and_then(|n| bin.syscall(n))),
+                Target::Socketcall { number, operation } => {
+                    ("syscall", Some(number), operation.or(Some("socketcall")))
+                }
                 Target::Import(i) => (
                     "import",
                     None,

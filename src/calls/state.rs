@@ -259,7 +259,21 @@ impl<'a> State<'a> {
     /// The argument value a register carries: a constant, or a pointer and
     /// the bytes behind it.
     pub(crate) fn value(&self, reg: u32) -> Value {
-        match self.get(reg) {
+        self.materialize(self.get(reg))
+    }
+
+    /// Read a word from a syscall argument vector in the frame or the image.
+    pub(crate) fn argument_word(&self, base: Val, offset: u8) -> Value {
+        let value = match base.plus(i64::from(offset)) {
+            Val::Stack(at) => self.load(at, self.pointer),
+            Val::Int(at) => self.read(at, self.pointer),
+            Val::Unknown => Val::Unknown,
+        };
+        self.materialize(value)
+    }
+
+    fn materialize(&self, value: Val) -> Value {
+        match value {
             Val::Unknown => Value::Unknown,
             Val::Int(n) => self.pointed(n).unwrap_or(Value::Int(n)),
             Val::Stack(off) => Value::Mem {

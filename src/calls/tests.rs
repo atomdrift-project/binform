@@ -287,10 +287,9 @@ fn small_constants_are_integers() {
     assert_eq!(syscall(&calls).args[2], Value::Int(16));
 }
 
-/// Only `svc #0` is a Linux syscall: a non-zero comment is another ABI's, and
-/// only clobbers r0.
+/// An unrelated supervisor call must not inherit the EABI number in r7.
 #[test]
-fn arm_svc_requires_a_zero_comment() {
+fn arm_svc_ignores_unrelated_immediates() {
     let (_, calls) = walk(
         Arch::Arm,
         0x1000,
@@ -305,6 +304,78 @@ fn arm_svc_requires_a_zero_comment() {
     let exit = syscall(&calls);
     assert_eq!(exit.target, Target::Syscall(Some(1)));
     assert_eq!(exit.addr, 0x1008, "the svc #0 at offset 8");
+}
+
+#[test]
+fn arm_oabi_uses_the_immediate_for_write() {
+    let (_, calls) = walk(
+        Arch::Arm,
+        0x1000,
+        0x1000,
+        code(&[
+            0xe3a07001, // mov r7, #1
+            0xe3a00001, // mov r0, #1
+            0xef900004, // svc #0x900004 (OABI write)
+            0xe12fff1e, // bx lr
+        ]),
+    );
+    let write = syscall(&calls);
+    assert_eq!(write.target, Target::Syscall(Some(4)));
+    assert_eq!(write.args[0], Value::Int(1));
+}
+
+#[test]
+fn arm_oabi_socketcall_unpacks_the_stack_vector() {
+    let (_, calls) = walk(
+        Arch::Arm,
+        0x1000,
+        0x1000,
+        code(&[
+            0xe3a00002, // mov r0, #2 (AF_INET)
+            0xe3a01001, // mov r1, #1 (SOCK_STREAM)
+            0xe3a02006, // mov r2, #6 (IPPROTO_TCP)
+            0xe92d0007, // push {r0, r1, r2}
+            0xe3a00001, // mov r0, #1 (SYS_SOCKET)
+            0xe1a0100d, // mov r1, sp
+            0xef900066, // svc #0x900066 (OABI socketcall)
+            0xe12fff1e, // bx lr
+        ]),
+    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].target,
+        Target::Socketcall {
+            number: 102,
+            operation: Some("socket")
+        }
+    );
+    assert_eq!(
+        calls[0].args,
+        vec![Value::Int(2), Value::Int(1), Value::Int(6)]
+    );
+}
+
+#[test]
+fn arm_oabi_socketcall_preserves_an_unknown_selector() {
+    let (_, calls) = walk(
+        Arch::Arm,
+        0x1000,
+        0x1000,
+        code(&[
+            0xe3a00015, // mov r0, #21 (unassigned selector)
+            0xef900066, // svc #0x900066 (OABI socketcall)
+            0xe12fff1e, // bx lr
+        ]),
+    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].target,
+        Target::Socketcall {
+            number: 102,
+            operation: None
+        }
+    );
+    assert_eq!(calls[0].args, vec![Value::Int(21)]);
 }
 
 /// `ldm sp!, {r4-r7}` loads r7 from a frame slot the walk does not know: the

@@ -10,22 +10,26 @@
 //! An instruction that may not run (an A32 condition, a Thumb `it` block)
 //! leaves only what holds whether it runs or not.
 //!
-//! The Linux Arm syscall ABI takes the number in `r7` and arguments in
-//! `r0..r6`; a call takes arguments in `r0..r3`.
+//! Linux Arm EABI takes the syscall number in `r7`; OABI puts it in the A32
+//! SVC instruction. Ordinary syscall arguments use `r0..r6`, and function
+//! calls take arguments in `r0..r3`.
 
 use super::state::{State, Val, rev16, word};
-use super::{Step, Tracker, flow};
-use crate::Binary;
+use super::{RawTarget, Site, Step, Tracker, flow};
 use crate::isa::Decoder;
+use crate::{Binary, Format};
 
 const SP: u32 = 13;
 const PC: u32 = 15;
+const OABI_BASE: u32 = 0x90_0000;
+const SOCKETCALL: u64 = 102;
 /// What a call may change: `r0..r3`, `r12` and the link register.
 const CLOBBERED: &[u32] = &[0, 1, 2, 3, 12, 14];
 
 pub(crate) struct Arm<'a> {
     decoder: Decoder<'a>,
     code: &'a [u8],
+    elf: bool,
     /// Instructions left in the current Thumb `it` block.
     it: u32,
 }
@@ -35,6 +39,7 @@ impl<'a> Arm<'a> {
         Self {
             decoder: Decoder::new(bin, crate::Arch::Arm),
             code: &[],
+            elf: bin.format == Format::Elf,
             it: 0,
         }
     }
@@ -77,17 +82,32 @@ impl<'a> Tracker<'a> for Arm<'a> {
             word(bytes).is_some_and(|w| w >> 28 < 0b1110)
         };
 
-        // `svc #0`, the Linux EABI syscall: the comment is zero, and the
-        // number is in `r7`. Any other comment is no Linux EABI syscall. A32
-        // `svc` is `cond 1111 imm24` with a real condition (`1111` is no
-        // condition); Thumb `svc` is `1101 1111 imm8`.
-        let svc = if thumb {
-            half(bytes) == Some(0xdf00)
+        // EABI uses SVC #0 in either instruction set. Linux OABI uses an
+        // A32 SVC with a number in the 0x90xxxx immediate range.
+        let immediate = if thumb {
+            (half(bytes) == Some(0xdf00)).then_some(0)
         } else {
-            word(bytes).is_some_and(|w| w & 0x0fff_ffff == 0x0f00_0000 && w >> 28 != 0b1111)
+            word(bytes)
+                .filter(|w| w & 0x0f00_0000 == 0x0f00_0000 && w >> 28 != 0b1111)
+                .map(|w| w & 0x00ff_ffff)
         };
-        if svc {
-            let step = Step::syscall(insn.len, state.get(7), (0..=6).map(|r| state.value(r)));
+        let step = match immediate {
+            Some(0) => Some(Step::syscall(
+                insn.len,
+                state.get(7),
+                (0..=6).map(|r| state.value(r)),
+            )),
+            Some(value) if self.elf && value & 0xff_0000 == OABI_BASE => {
+                let number = u64::from(value ^ OABI_BASE);
+                Some(if number == SOCKETCALL {
+                    socketcall(state, insn.len)
+                } else {
+                    Step::syscall(insn.len, Val::Int(number), (0..=6).map(|r| state.value(r)))
+                })
+            }
+            _ => None,
+        };
+        if let Some(step) = step {
             // The kernel returns in r0; r1..r7 survive.
             state.clear(0);
             return step;
@@ -122,6 +142,61 @@ impl<'a> Tracker<'a> for Arm<'a> {
         }
         Step::go(insn.len)
     }
+}
+
+/// Linux socketcall selector and argument count, in kernel selector order.
+const SOCKET_OPERATIONS: [(&str, u8); 21] = [
+    ("", 0),
+    ("socket", 3),
+    ("bind", 3),
+    ("connect", 3),
+    ("listen", 2),
+    ("accept", 3),
+    ("getsockname", 3),
+    ("getpeername", 3),
+    ("socketpair", 4),
+    ("send", 4),
+    ("recv", 4),
+    ("sendto", 6),
+    ("recvfrom", 6),
+    ("shutdown", 2),
+    ("setsockopt", 5),
+    ("getsockopt", 5),
+    ("sendmsg", 3),
+    ("recvmsg", 3),
+    ("accept4", 4),
+    ("recvmmsg", 5),
+    ("sendmmsg", 4),
+];
+
+fn socketcall(state: &State<'_>, len: u32) -> Step {
+    let operation = match state.get(0) {
+        Val::Int(n) => usize::try_from(n)
+            .ok()
+            .filter(|&n| n != 0)
+            .and_then(|n| SOCKET_OPERATIONS.get(n)),
+        _ => None,
+    };
+    let (operation, args) = match operation {
+        Some(&(name, count)) => {
+            let vector = state.get(1);
+            let args = (0..count)
+                .map(|index| state.argument_word(vector, index * 4))
+                .collect();
+            (Some(name), args)
+        }
+        None => (None, (0..=1).map(|r| state.value(r)).collect()),
+    };
+    Step::site(
+        len,
+        Site {
+            raw: RawTarget::Socketcall {
+                number: SOCKETCALL,
+                operation,
+            },
+            args,
+        },
+    )
 }
 
 /// A little-endian 16-bit halfword, widened.

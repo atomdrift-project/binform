@@ -60,6 +60,15 @@ pub enum Target {
     /// A syscall, by its number, `None` when the walk could not tell the
     /// number; resolve its name with [`Binary::syscall`](crate::Binary::syscall).
     Syscall(Option<u64>),
+    /// A Linux `socketcall` with the physical syscall number and, when known,
+    /// the socket operation. For a known operation, [`Call::args`] contains
+    /// the unpacked operation arguments.
+    Socketcall {
+        /// The kernel syscall number for the multiplexed entry point.
+        number: u64,
+        /// The operation selected by the first syscall argument, when known.
+        operation: Option<&'static str>,
+    },
     /// A call that reaches an import, through its slot or through a stub
     /// that only jumps through the slot: the index into
     /// [`Binary::imports`](crate::Binary::imports).
@@ -366,6 +375,7 @@ impl<'b> Targets<'b> {
         args.shrink_to_fit();
         let target = match site.raw {
             RawTarget::Syscall(number) => Target::Syscall(number),
+            RawTarget::Socketcall { number, operation } => Target::Socketcall { number, operation },
             RawTarget::Call(to) => self
                 .stubs
                 .get(&to)
@@ -392,6 +402,11 @@ pub(crate) struct Site {
 pub(crate) enum RawTarget {
     /// A syscall, by its number when known.
     Syscall(Option<u64>),
+    /// A multiplexed Linux socket syscall.
+    Socketcall {
+        number: u64,
+        operation: Option<&'static str>,
+    },
     /// A direct call to this address.
     Call(u64),
     /// A call through the pointer stored at this address.
