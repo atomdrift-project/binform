@@ -35,6 +35,6 @@ of binaries, and the fixtures are checked against rizin 0.8.2's listings.
 
 ## Status
 
-binform is young (version 0.9) and its API may change. What it does not yet
+Stable. What it does not yet
 read is in [docs/limitations.md](docs/limitations.md). Bug reports with
 samples help most; see [CONTRIBUTING.md](CONTRIBUTING.md). Apache-2.0.
