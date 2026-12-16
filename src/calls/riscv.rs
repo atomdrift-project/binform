@@ -16,9 +16,7 @@ use crate::{Arch, Binary};
 
 const SP: u32 = 2;
 /// Caller-saved registers: `ra`, `t0..t2`, `a0..a7`, `t3..t6`.
-const CLOBBERED: &[u32] = &[
-    1, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31,
-];
+const CLOBBERED: &[u32] = &[1, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31];
 
 pub(crate) struct RiscV<'a> {
     decoder: Decoder<'a>,
@@ -156,19 +154,21 @@ fn track_full(state: &mut State<'_>, w: u32, addr: u64, wide: bool) {
         0x1b if wide => {
             let imm = sext(u64::from(w >> 20), 12);
             let res = match (funct3, zr(state, rs1)) {
-                (0, Val::Int(v)) => Val::Int(sext(v.wrapping_add_signed(imm) & 0xffff_ffff, 32) as u64),
+                (0, Val::Int(v)) => {
+                    Val::Int(sext(v.wrapping_add_signed(imm) & 0xffff_ffff, 32) as u64)
+                }
                 (1, Val::Int(v)) => {
                     let shamt = (w >> 20) & 0x1f;
-                    Val::Int(sext((v as u32).wrapping_shl(shamt), 32) as u64)
+                    Val::Int(sext(v.wrapping_shl(shamt), 32).cast_unsigned())
                 }
                 (5, Val::Int(v)) => {
                     let shamt = (w >> 20) & 0x1f;
                     let shifted = if (w & 0x4000_0000) == 0 {
-                        (v as u32).wrapping_shr(shamt)
+                        sext((v & 0xffff_ffff).wrapping_shr(shamt), 32)
                     } else {
-                        ((v as i32).wrapping_shr(shamt)) as u32
+                        sext(v, 32).wrapping_shr(shamt)
                     };
-                    Val::Int(sext(shifted, 32) as u64)
+                    Val::Int(shifted.cast_unsigned())
                 }
                 _ => Val::Unknown,
             };
@@ -305,7 +305,9 @@ fn track_compressed(state: &mut State<'_>, h: u16, wide: bool) {
             if rd != 0 {
                 let v = if f3 == 1 && wide {
                     match zr(state, rd) {
-                        Val::Int(x) => Val::Int(sext(x.wrapping_add_signed(imm) & 0xffff_ffff, 32) as u64),
+                        Val::Int(x) => {
+                            Val::Int(sext(x.wrapping_add_signed(imm) & 0xffff_ffff, 32) as u64)
+                        }
                         _ => Val::Unknown,
                     }
                 } else {

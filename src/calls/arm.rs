@@ -181,7 +181,7 @@ fn socketcall(state: &State<'_>, len: u32) -> Step {
         Some(&(name, count)) => {
             let vector = state.get(1);
             let args = (0..count)
-                .map(|index| state.argument_word(vector, index * 4))
+                .map(|index| state.argument_word(vector, index.wrapping_mul(4)))
                 .collect();
             (Some(name), args)
         }

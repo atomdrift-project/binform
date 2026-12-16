@@ -124,13 +124,17 @@ fn track(state: &mut State<'_>, w: u32, wide: bool) {
                     Val::Int(y.wrapping_shl(shamt))
                 }
                 // srl
-                (0x02, _, Val::Int(y)) => Val::Int((y as u32).wrapping_shr(shamt).into()),
+                (0x02, _, Val::Int(y)) => Val::Int((y & 0xffff_ffff).wrapping_shr(shamt)),
                 // sra
-                (0x03, _, Val::Int(y)) => Val::Int(sext(((y as i32).wrapping_shr(shamt)) as u32 as u64, 32) as u64),
+                (0x03, _, Val::Int(y)) => Val::Int(sext(y, 32).wrapping_shr(shamt).cast_unsigned()),
                 // add / addu / daddu
                 (0x20 | 0x21 | 0x2d, Val::Int(x), Val::Int(y)) => Val::Int(x.wrapping_add(y)),
-                (0x20 | 0x21 | 0x2d, Val::Stack(o), Val::Int(y)) => Val::Stack(o.wrapping_add(y as i64)),
-                (0x20 | 0x21 | 0x2d, Val::Int(x), Val::Stack(o)) => Val::Stack(o.wrapping_add(x as i64)),
+                (0x20 | 0x21 | 0x2d, Val::Stack(o), Val::Int(y)) => {
+                    Val::Stack(o.wrapping_add(y as i64))
+                }
+                (0x20 | 0x21 | 0x2d, Val::Int(x), Val::Stack(o)) => {
+                    Val::Stack(o.wrapping_add(x as i64))
+                }
                 // sub / subu / dsubu
                 (0x22 | 0x23 | 0x2f, Val::Int(x), Val::Int(y)) => Val::Int(x.wrapping_sub(y)),
                 // and / or (including `move rd, rs`) / xor / nor
@@ -197,7 +201,9 @@ fn track(state: &mut State<'_>, w: u32, wide: bool) {
                 Val::Unknown => Val::Unknown,
             };
             let val = match raw {
-                Val::Int(v) if signed && width < 8 => Val::Int(sext(v, u32::from(width) * 8) as u64),
+                Val::Int(v) if signed && width < 8 => {
+                    Val::Int(sext(v, u32::from(width) * 8) as u64)
+                }
                 other => other,
             };
             set_zr(state, rt, val, wide);
