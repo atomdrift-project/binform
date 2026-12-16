@@ -4,6 +4,19 @@ Notable changes to binform. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-16
+
+### Features
+
+- The `calls` walk now tracks MIPS32 and MIPS64 syscalls and arguments, delay slots and both byte orders included.
+- RISC-V RV32 and RV64 syscalls and call arguments are now tracked, compressed `C` instructions included.
+- Older Linux Arm OABI syscalls hidden in `svc` immediates are now recovered instead of ignored.
+- Multiplexed Arm OABI socketcalls now report `Target::Socketcall` with the operation named and its argument vector unpacked.
+
+### Fixes
+
+- Calls and jumps through rebased GOT slots now follow internal code, recovering frameless static-PIE syscall stubs.
+
 ## [0.9.2] - 2026-11-22
 
 ### Features
