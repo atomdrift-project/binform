@@ -20,6 +20,8 @@
 
 mod arm;
 mod arm64;
+mod mips;
+mod riscv;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -113,6 +115,15 @@ pub fn calls(bin: &Binary<'_>, funcs: &Recovery) -> Vec<Call> {
         Arch::X86_64 => run(bin, arch, funcs, x86::X86::new(64)),
         Arch::Arm => run(bin, arch, funcs, arm::Arm::new(bin)),
         Arch::Arm64 => run(bin, arch, funcs, arm64::Arm64::new(bin)),
+        Arch::RiscV32 | Arch::RiscV64 => run(bin, arch, funcs, riscv::RiscV::new(bin, arch)),
+        Arch::Mips
+        | Arch::MipsEl
+        | Arch::Mips64
+        | Arch::Mips64El
+        | Arch::MipsR6
+        | Arch::MipsR6El
+        | Arch::Mips64R6
+        | Arch::Mips64R6El => run(bin, arch, funcs, mips::Mips::new(bin, arch)),
         _ => Vec::new(),
     }
 }

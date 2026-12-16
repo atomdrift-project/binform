@@ -948,3 +948,74 @@ fn rebased_got_call_recovers_frameless_syscall_stub() {
         "memfd_create syscall inside stub should be recovered: {recovered:#?}"
     );
 }
+
+/// RISC-V64 syscall recovery tracks `addi`/`ecall` (including compressed `c.li`)
+/// for syscall number `a7` and arguments `a0..a5`.
+#[test]
+fn riscv64_syscall_recovers_number_and_args() {
+    let mut code = Vec::new();
+    let emit = |buf: &mut Vec<u8>, w: u32| buf.extend_from_slice(&w.to_le_bytes());
+    let addi = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+    };
+    // bpf(BPF_PROG_LOAD=5, ...): a0=5, a7=280, ecall
+    emit(&mut code, addi(10, 0, 5));
+    emit(&mut code, addi(17, 0, 280));
+    emit(&mut code, 0x0000_0073); // ecall
+    // mmap(..., PROT_RWX=7, MAP_PRIVATE|MAP_ANON=0x22, ...): a2=7, a3=0x22, a7=222, ecall
+    emit(&mut code, addi(12, 0, 7));
+    emit(&mut code, addi(13, 0, 0x22));
+    emit(&mut code, addi(17, 0, 222));
+    emit(&mut code, 0x0000_0073); // ecall
+    // ret (jalr x0, ra, 0)
+    emit(&mut code, 0x0000_8067);
+
+    let bin = image(Arch::RiscV64, 0x1000, code.clone());
+    let funcs = one(0x1000, code.len() as u64, Vec::new());
+    let recovered = calls(&bin, &funcs);
+
+    let bpf = recovered
+        .iter()
+        .find(|c| c.target == Target::Syscall(Some(280)))
+        .expect("bpf syscall recovered");
+    assert_eq!(bin.syscall(280), Some("bpf"));
+    assert_eq!(bpf.args.first(), Some(&Value::Int(5)));
+
+    let mmap = recovered
+        .iter()
+        .find(|c| c.target == Target::Syscall(Some(222)))
+        .expect("mmap syscall recovered");
+    assert_eq!(bin.syscall(222), Some("mmap"));
+    assert_eq!(mmap.args.get(2), Some(&Value::Int(7)));
+    assert_eq!(mmap.args.get(3), Some(&Value::Int(0x22)));
+}
+
+/// MIPS O32 (little-endian) syscall recovery tracks `addiu`/`ori`/`syscall` for
+/// `$v0` syscall number and `$a0..$a3` arguments.
+#[test]
+fn mips_o32_syscall_recovers_number_and_args() {
+    let mut code = Vec::new();
+    let emit = |buf: &mut Vec<u8>, w: u32| buf.extend_from_slice(&w.to_le_bytes());
+    let addiu = |rt: u32, rs: u32, imm: i16| -> u32 {
+        (0x09 << 26) | (rs << 21) | (rt << 16) | u32::from(imm as u16)
+    };
+    // socket(AF_INET=2, SOCK_RAW=3, IPPROTO_ICMP=1): $a0=2, $a1=3, $a2=1, $v0=4183, syscall
+    emit(&mut code, addiu(4, 0, 2));
+    emit(&mut code, addiu(5, 0, 3));
+    emit(&mut code, addiu(6, 0, 1));
+    emit(&mut code, addiu(2, 0, 4183));
+    emit(&mut code, 0x0000_000c); // syscall
+    emit(&mut code, 0x03e0_0008); // jr $ra
+    emit(&mut code, 0x0000_0000); // nop
+
+    let bin = image(Arch::MipsEl, 0x1000, code.clone());
+    let funcs = one(0x1000, code.len() as u64, Vec::new());
+    let recovered = calls(&bin, &funcs);
+
+    let sock = recovered
+        .iter()
+        .find(|c| c.target == Target::Syscall(Some(4183)))
+        .expect("socket syscall recovered");
+    assert_eq!(bin.syscall(4183), Some("socket"));
+    assert_eq!(sock.args, [Value::Int(2), Value::Int(3), Value::Int(1)]);
+}
