@@ -4,7 +4,7 @@ only rizin 0x10708 fcn.00010708: inside 0x104f0
 0x104c0 size=48 blocks=1 edges=0 cc=1 cases=0 found=ENTRY | SWEEP rizin=1/1
 0x104f0 size=640 blocks=46 edges=70 cc=26 cases=0 found=TAIL_CALL rizin=-
 0x10780 size=40 blocks=1 edges=1 cc=0 cases=0 found=TAIL_CALL rizin=-
-0x107c0 size=408 blocks=24 edges=43 cc=23 cases=20 found=UNWIND rizin=-
+0x107c0 size=408 blocks=24 edges=43 cc=23 cases=20 found=UNWIND | CALL rizin=-
 0x10970 size=20 blocks=1 edges=0 cc=1 cases=0 found=UNWIND | CALL | SWEEP rizin=1/1
 0x10990 size=68 blocks=3 edges=2 cc=3 cases=0 found=UNWIND | CALL | SWEEP | TAIL_CALL rizin=3/2
 0x109e0 size=120 blocks=1 edges=0 cc=1 cases=0 found=UNWIND rizin=-

@@ -905,3 +905,46 @@ fn fixture_plt_calls_reach_imports() {
         assert_eq!(call.args, [Value::Int(8)]);
     });
 }
+
+/// Static-PIE musl binaries call internal syscall wrappers (compiled without
+/// `.eh_frame` or frame pointers) through `R_*_RELATIVE` GOT slots. Recovery
+/// follows the rebased slot to the wrapper and finds its direct syscall.
+#[test]
+fn rebased_got_call_recovers_frameless_syscall_stub() {
+    let mut bin = image(
+        Arch::X86_64,
+        0x1000,
+        vec![
+            // 0x1000: call qword ptr [rip + 0x1ffa] -> slot 0x3000; ret
+            0xff, 0x15, 0xfa, 0x1f, 0x00, 0x00, 0xc3, 0x90,
+            // 0x1008: sub rsp, 8; mov eax, 319 (memfd_create); syscall; add rsp, 8; ret
+            0x48, 0x83, 0xec, 0x08, 0xb8, 0x3f, 0x01, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xc4,
+            0x08, 0xc3,
+        ],
+    );
+    bin.segments.push(Segment {
+        addr: 0x3000,
+        bytes: vec![0u8; 8].into(),
+        executable: false,
+    });
+    bin.rebased.push((0x3000, 0x1008));
+
+    let funcs = crate::recover(&bin, &crate::Limits::DEFAULT);
+    assert!(
+        funcs.function(0x1008).is_some(),
+        "rebased GOT target 0x1008 should be recovered as a function"
+    );
+    let recovered = calls(&bin, &funcs);
+    assert!(
+        recovered
+            .iter()
+            .any(|c| c.addr == 0x1000 && c.target == Target::Addr(0x1008)),
+        "caller slot call should resolve to 0x1008: {recovered:#?}"
+    );
+    assert!(
+        recovered
+            .iter()
+            .any(|c| c.target == Target::Syscall(Some(319))),
+        "memfd_create syscall inside stub should be recovered: {recovered:#?}"
+    );
+}

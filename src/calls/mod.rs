@@ -349,6 +349,8 @@ struct Targets<'b> {
     stubs: HashMap<u64, usize>,
     /// Function entry to its landing pads.
     pads: HashMap<u64, Vec<u64>>,
+    /// Rebased slot address to internal target address (e.g., static-PIE GOT).
+    rebased: HashMap<u64, u64>,
 }
 
 impl<'b> Targets<'b> {
@@ -362,7 +364,13 @@ impl<'b> Targets<'b> {
         for handler in &bin.handlers {
             pads.entry(handler.function).or_default().push(handler.addr);
         }
-        Self { bin, stubs, pads }
+        let rebased = bin.rebased.iter().copied().collect();
+        Self {
+            bin,
+            stubs,
+            pads,
+            rebased,
+        }
     }
 
     /// The call a site the tracker found makes.
@@ -385,7 +393,9 @@ impl<'b> Targets<'b> {
             RawTarget::Slot(slot) => self
                 .bin
                 .import(slot)
-                .map_or(Target::Unknown, |(index, _)| Target::Import(index)),
+                .map(|(index, _)| Target::Import(index))
+                .or_else(|| self.rebased.get(&slot).copied().map(Target::Addr))
+                .unwrap_or(Target::Unknown),
             RawTarget::Indirect => Target::Unknown,
         };
         Call { addr, target, args }

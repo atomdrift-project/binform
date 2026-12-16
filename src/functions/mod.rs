@@ -1234,10 +1234,19 @@ impl<'a> Work<'a> {
                 walk.mains
                     .extend(self.main(walk.entry, slot, next, tracker));
                 tracker.call(self.decoder.call_preserved());
-                walk.refer(addr, self.slot(slot), RefKind::Call);
-                if self.noreturn.contains(&slot) {
-                    walk.ends.insert(addr);
-                    return false;
+                if let Some(to) = self.rebased_code(slot) {
+                    walk.refer(addr, Dest::Code(to), RefKind::Call);
+                    walk.calls.push(to);
+                    if self.never_returns(to, next) {
+                        walk.ends.insert(addr);
+                        return false;
+                    }
+                } else {
+                    walk.refer(addr, self.slot(slot), RefKind::Call);
+                    if self.noreturn.contains(&slot) {
+                        walk.ends.insert(addr);
+                        return false;
+                    }
                 }
             }
             Flow::Branch(to) => {
@@ -1252,7 +1261,12 @@ impl<'a> Work<'a> {
                 return false;
             }
             Flow::JumpSlot(slot) => {
-                walk.refer(addr, self.slot(slot), RefKind::Jump);
+                if let Some(to) = self.rebased_code(slot) {
+                    walk.refer(addr, Dest::Code(to), RefKind::Jump);
+                    walk.tails.push(to);
+                } else {
+                    walk.refer(addr, self.slot(slot), RefKind::Jump);
+                }
                 return insn.falls;
             }
             Flow::JumpMemory(_)
@@ -1298,6 +1312,18 @@ impl<'a> Work<'a> {
             addr,
             import: self.imports.get(&addr).copied().flatten(),
         }
+    }
+
+    /// An internal code target held by a non-import rebased GOT slot (e.g.,
+    /// static-PIE `R_*_RELATIVE` calls to musl/libc wrappers lacking unwind tables).
+    fn rebased_code(&self, slot: u64) -> Option<u64> {
+        if self.imports.contains_key(&slot) {
+            return None;
+        }
+        self.rebased
+            .get(&slot)
+            .copied()
+            .filter(|&to| self.memory.is_code(to))
     }
 
     /// Queue `to`, reached with the register values in `tracker`, as a

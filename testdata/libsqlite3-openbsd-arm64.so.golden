@@ -2633,8 +2633,8 @@ only rizin 0x1ca724 sym.imp.pthread_mutexattr_destroy: inside 0x1ca720
 0x896d0 size=260 blocks=16 edges=22 cc=10 cases=0 found=SYMBOL | UNWIND | CALL | SWEEP rizin=1/0
 0x897d4 size=280 blocks=12 edges=18 cc=6 cases=0 found=SYMBOL | UNWIND | CALL | SWEEP rizin=12/6
 0x898ec size=8 blocks=1 edges=1 cc=0 cases=0 found=SYMBOL | UNWIND rizin=-
-0x898f4 size=476 blocks=18 edges=25 cc=11 cases=0 found=SYMBOL | UNWIND rizin=-
-0x89ad0 size=1314848 blocks=2 edges=2 cc=0 cases=0 found=SYMBOL | UNWIND rizin=-
+0x898f4 size=476 blocks=18 edges=25 cc=11 cases=0 found=SYMBOL | UNWIND | CALL rizin=-
+0x89ad0 size=1314848 blocks=2 edges=2 cc=0 cases=0 found=SYMBOL | UNWIND | CALL rizin=-
 0x89ad8 size=408 blocks=17 edges=25 cc=12 cases=0 found=SYMBOL | UNWIND | CALL | SWEEP rizin=1/0
 0x89c70 size=156 blocks=3 edges=2 cc=3 cases=0 found=SYMBOL | UNWIND | CALL | SWEEP rizin=1/0
 0x89d0c size=372 blocks=14 edges=19 cc=9 cases=0 found=SYMBOL | UNWIND | CALL | SWEEP rizin=1/0

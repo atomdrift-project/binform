@@ -636,9 +636,9 @@ only rizin 0x1b44bc fcn.001b44bc: inside 0x1b44b0
 0x766e0 size=66 blocks=5 edges=5 cc=4 cases=0 found=UNWIND rizin=-
 0x76730 size=211 blocks=15 edges=21 cc=10 cases=0 found=UNWIND | CALL | SWEEP rizin=15/9
 0x76810 size=371 blocks=17 edges=23 cc=10 cases=0 found=UNWIND | CALL | SWEEP rizin=17/10
-0x76990 size=12 blocks=1 edges=1 cc=0 cases=0 found=UNWIND rizin=-
-0x769a0 size=481 blocks=19 edges=26 cc=11 cases=0 found=UNWIND rizin=19/11
-0x76b90 size=15 blocks=1 edges=1 cc=0 cases=0 found=UNWIND rizin=-
+0x76990 size=12 blocks=1 edges=1 cc=0 cases=0 found=UNWIND | CALL rizin=-
+0x769a0 size=481 blocks=19 edges=26 cc=11 cases=0 found=UNWIND | CALL rizin=19/11
+0x76b90 size=15 blocks=1 edges=1 cc=0 cases=0 found=UNWIND | CALL rizin=-
 0x76ba0 size=331 blocks=17 edges=25 cc=12 cases=0 found=UNWIND | CALL | SWEEP rizin=17/11
 0x76cf0 size=182 blocks=3 edges=2 cc=3 cases=0 found=UNWIND | CALL | SWEEP rizin=3/2
 0x76db0 size=364 blocks=14 edges=19 cc=9 cases=0 found=UNWIND | CALL | SWEEP rizin=14/8

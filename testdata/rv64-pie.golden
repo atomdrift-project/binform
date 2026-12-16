@@ -1,7 +1,8 @@
-# binform: 47 functions, 4620 bytes of code covered, 0 landing pads, 20 cases
+# binform: 48 functions, 4662 bytes of code covered, 0 landing pads, 20 cases
 # rizin: 1 functions; 1 shared, 1 with the same blocks (1 of 1 without landing pads)
 0x169c size=30 blocks=1 edges=1 cc=0 cases=0 found=ENTRY rizin=1/1
 0x16ba size=330 blocks=44 edges=68 cc=26 cases=0 found=TAIL_CALL rizin=-
+0x1804 size=42 blocks=1 edges=1 cc=0 cases=0 found=TAIL_CALL rizin=-
 0x182e size=280 blocks=24 edges=43 cc=23 cases=20 found=UNWIND | CALL rizin=-
 0x1946 size=20 blocks=1 edges=0 cc=1 cases=0 found=UNWIND | CALL | SWEEP | TAIL_CALL rizin=-
 0x195a size=38 blocks=3 edges=3 cc=2 cases=0 found=UNWIND | CALL | SWEEP | TAIL_CALL rizin=-

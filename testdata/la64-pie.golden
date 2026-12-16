@@ -3,7 +3,7 @@
 0x10700 size=24 blocks=1 edges=1 cc=0 cases=0 found=ENTRY rizin=48/20
 0x10800 size=840 blocks=45 edges=70 cc=25 cases=0 found=TAIL_CALL rizin=-
 0x10b18 size=48 blocks=1 edges=1 cc=0 cases=0 found=POINTER rizin=-
-0x10b60 size=392 blocks=24 edges=43 cc=23 cases=20 found=UNWIND rizin=-
+0x10b60 size=392 blocks=24 edges=43 cc=23 cases=20 found=UNWIND | CALL rizin=-
 0x10d00 size=40 blocks=1 edges=0 cc=1 cases=0 found=UNWIND | CALL | SWEEP | TAIL_CALL rizin=-
 0x10d40 size=64 blocks=3 edges=3 cc=2 cases=0 found=UNWIND | CALL | SWEEP | TAIL_CALL rizin=-
 0x10d80 size=112 blocks=1 edges=0 cc=1 cases=0 found=UNWIND | POINTER rizin=-
