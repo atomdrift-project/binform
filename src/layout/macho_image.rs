@@ -332,8 +332,6 @@ fn lsda_span(info: &[u8]) -> Option<&[u8]> {
 mod tests {
     use super::*;
 
-    /// A compact unwind table: two first-level entries (the second the
-    /// sentinel) and the run of LSDA entries between them.
     /// An object's sections start at address zero, and so does its first
     /// function: that is an address, not the lack of one.
     #[test]
@@ -358,7 +356,9 @@ mod tests {
         words(&[1, 0x010f, 0, 0, 4, 0x010f, 4, 0]);
         file.extend_from_slice(b"\0_a\0_b\0");
 
-        let binary = crate::parse(&file).expect("a minimal object");
+        let Ok(binary) = crate::parse(&file) else {
+            panic!("a minimal object should parse");
+        };
         let exports: Vec<_> = binary
             .exports()
             .iter()
@@ -367,6 +367,8 @@ mod tests {
         assert_eq!(exports, [("_a", Some(0)), ("_b", Some(4))]);
     }
 
+    /// A compact unwind table: two first-level entries (the second the
+    /// sentinel) and the run of LSDA entries between them.
     #[test]
     fn unwind_info_names_lsdas() {
         let words: [u32; 17] = [
