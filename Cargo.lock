@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "binform"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "gimli",
  "iced-x86",

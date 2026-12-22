@@ -4,7 +4,7 @@ Notable changes to binform. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.1] - 2026-12-22
 
 ### Security
 
@@ -13,6 +13,10 @@ follow [Semantic Versioning](https://semver.org/).
 - Overlapping functions and jumps that share a table no longer multiply references without bound; recovery stops and sets `truncated`.
 - A jump table is no longer read past the entry that ends it, work that came out of no budget.
 - Long runs of branches no longer copy every register's value for each, and repeated call arguments are now bounded.
+
+### Fixes
+
+- Mach-O exports at address zero, such as an object file's first function, now keep their address.
 
 ## [1.0.0] - 2026-12-16
 
