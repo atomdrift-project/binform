@@ -105,6 +105,11 @@ impl Tracker {
         });
     }
 
+    /// How many registers it knows a value for: what a copy of it costs.
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+
     /// The fixed address in `reg`.
     pub(crate) fn held(&self, reg: u32) -> Option<u64> {
         match self.get(reg)? {
@@ -365,8 +370,9 @@ impl Table {
 
     /// The case targets in case-value order, up to `most` and up to the
     /// first that is not code: past it the table has ended, or was never
-    /// one. A target counts once per case value that selects it.
-    pub(crate) fn targets(&self, memory: &Memory<'_>, most: usize) -> Vec<u64> {
+    /// one. A target counts once per case value that selects it. Read as
+    /// they are asked for: a caller that stops early pays for no more.
+    pub(crate) fn targets(&self, memory: &Memory<'_>, most: usize) -> impl Iterator<Item = u64> {
         let most = u64::try_from(most).unwrap_or(u64::MAX);
         let (n, map) = match self.cases {
             Cases::First(n) => (n, None),
@@ -376,28 +382,26 @@ impl Table {
             Cases::Unbounded if self.base.is_none() && self.size == self.scale => (most, None),
             Cases::Unbounded => (0, None),
         };
-        (0..n.min(most))
-            .map_while(|value| {
-                let slot = match map {
-                    Some(bytes) => memory.read(bytes.wrapping_add(value), 1)?,
-                    None => value,
-                };
-                let at = self
-                    .addr
-                    .wrapping_add(slot.wrapping_mul(u64::from(self.scale)));
-                let entry = match self.size {
-                    0 => slot,
-                    size => memory.read(at, size)?,
-                };
-                let entry = if self.signed {
-                    sign_extend(entry, self.size)
-                } else {
-                    entry
-                };
-                let target = self.base.unwrap_or(0).wrapping_add(entry << self.shift) & self.mask;
-                memory.is_code(target).then_some(target)
-            })
-            .collect()
+        (0..n.min(most)).map_while(move |value| {
+            let slot = match map {
+                Some(bytes) => memory.read(bytes.wrapping_add(value), 1)?,
+                None => value,
+            };
+            let at = self
+                .addr
+                .wrapping_add(slot.wrapping_mul(u64::from(self.scale)));
+            let entry = match self.size {
+                0 => slot,
+                size => memory.read(at, size)?,
+            };
+            let entry = if self.signed {
+                sign_extend(entry, self.size)
+            } else {
+                entry
+            };
+            let target = self.base.unwrap_or(0).wrapping_add(entry << self.shift) & self.mask;
+            memory.is_code(target).then_some(target)
+        })
     }
 }
 
@@ -463,7 +467,7 @@ mod tests {
         ];
         let memory = Memory::new(&segments);
         // `cmp eax, 2` admits three cases; the fourth entry is not read.
-        let targets = table.map(|table| table.targets(&memory, 512));
+        let targets = table.map(|table| table.targets(&memory, 512).collect());
         assert_eq!(targets, Some(vec![0x1000, 0x1004, 0x1008]));
     }
 
@@ -486,7 +490,7 @@ mod tests {
             },
         ];
         let memory = Memory::new(&segments);
-        let targets = table.map(|table| table.targets(&memory, 512));
+        let targets = table.map(|table| table.targets(&memory, 512).collect());
         assert_eq!(targets, Some(vec![0x1000, 0x1004]));
     }
 
@@ -532,7 +536,7 @@ mod tests {
             },
         ];
         let memory = Memory::new(&segments);
-        let targets = table.map(|table| table.targets(&memory, 512));
+        let targets = table.map(|table| table.targets(&memory, 512).collect());
         assert_eq!(targets, Some(vec![0x1_1008, 0x1_1000, 0x1_1008, 0x1_1008]));
     }
 
@@ -568,7 +572,7 @@ mod tests {
             },
         ];
         let memory = Memory::new(&segments);
-        let targets = table.map(|table| table.targets(&memory, 512));
+        let targets = table.map(|table| table.targets(&memory, 512).collect());
         assert_eq!(targets, Some(vec![0x1000, 0x1008]));
     }
 

@@ -40,6 +40,14 @@ use std::ops::RangeInclusive;
 /// mapped segment copies no more.
 pub(crate) const MAX_POINTED: usize = 64;
 
+/// Bytes of memory all calls' arguments may take, for each byte of code:
+/// several times what real code comes to. Syscalls two bytes apart may each
+/// pass the same six pointers, a kilobyte of arguments at every one.
+const ARGS_PER_CODE_BYTE: usize = 32;
+
+/// The least of that memory, for the smallest binaries.
+const LEAST_ARGS: usize = 64 << 20;
+
 /// A call or syscall, and the values of its arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -51,7 +59,9 @@ pub struct Call {
     /// Its arguments, in the calling convention's order: the integer and
     /// pointer registers that carry the first arguments, as many as the
     /// convention and the tracker resolve. A trailing [`Value::Unknown`] is
-    /// dropped, so the vector is as long as the last argument known.
+    /// dropped, so the vector is as long as the last argument known. Empty
+    /// past a bound on the memory all calls' arguments take, which only a
+    /// file made to exhaust it reaches.
     pub args: Vec<Value>,
 }
 
@@ -153,7 +163,12 @@ fn run<'a, T: Tracker<'a>>(
 ) -> Vec<Call> {
     let memory = Memory::for_arch(&bin.segments, arch);
     let targets = Targets::new(bin, funcs);
-    let mut shared = Shared::new(funcs);
+    // Each byte once, however many segments claim it.
+    let code = memory
+        .spans()
+        .filter(|span| span.executable)
+        .fold(0, |code: usize, span| code.saturating_add(span.bytes.len()));
+    let mut shared = Shared::new(funcs, code);
     for function in &funcs.functions {
         walk(
             &memory,
@@ -177,10 +192,13 @@ struct Shared {
     walked: HashSet<u64>,
     /// The call sites found, by address.
     found: HashMap<u64, Call>,
+    /// Bytes of memory left for the arguments of the calls found.
+    args: usize,
 }
 
 impl Shared {
-    fn new(funcs: &Recovery) -> Self {
+    /// For a binary of `code` bytes of code.
+    fn new(funcs: &Recovery, code: usize) -> Self {
         let mut runs: Vec<(u64, u64)> = funcs.runs.values().flatten().copied().collect();
         runs.sort_unstable();
         let mut decoded: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
@@ -194,6 +212,7 @@ impl Shared {
             decoded,
             walked: HashSet::new(),
             found: HashMap::new(),
+            args: code.saturating_mul(ARGS_PER_CODE_BYTE).max(LEAST_ARGS),
         }
     }
 
@@ -212,19 +231,39 @@ impl Shared {
     /// Record `call`. Recovered functions can overlap, so one instruction
     /// may be walked from several of them; an address is one call site, so
     /// a single record is kept per address: the one whose arguments the
-    /// richest walk resolved, the first of those equally rich.
-    fn record(&mut self, call: Call) {
+    /// richest walk resolved, the first of those equally rich. A call whose
+    /// arguments do not fit in the memory left is recorded without them.
+    fn record(&mut self, mut call: Call) {
+        let cost = footprint(&call);
         match self.found.entry(call.addr) {
             Entry::Vacant(slot) => {
+                match self.args.checked_sub(cost) {
+                    Some(left) => self.args = left,
+                    None => call.args = Vec::new(),
+                }
                 slot.insert(call);
             }
             Entry::Occupied(mut slot) => {
-                if richness(&call) > richness(slot.get()) {
+                let room = self.args.saturating_add(footprint(slot.get()));
+                if richness(&call) > richness(slot.get())
+                    && let Some(left) = room.checked_sub(cost)
+                {
+                    self.args = left;
                     slot.insert(call);
                 }
             }
         }
     }
+}
+
+/// The memory a call's arguments take, in bytes.
+fn footprint(call: &Call) -> usize {
+    let pointed = call.args.iter().map(|value| match value {
+        Value::Mem { bytes, .. } => bytes.capacity().saturating_mul(size_of::<Option<u8>>()),
+        _ => 0,
+    });
+    let values = call.args.capacity().saturating_mul(size_of::<Value>());
+    pointed.fold(values, usize::saturating_add)
 }
 
 /// How much a site's arguments resolved, for choosing between records of the

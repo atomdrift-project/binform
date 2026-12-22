@@ -139,7 +139,8 @@ fn go_seeds(functions: Vec<(u64, String)>) -> impl Iterator<Item = Seed> {
 }
 
 /// One import per name, in first-seen order, each with the first slot that
-/// names it.
+/// names it. Every import may come from one library with a long name: past
+/// [`limits::NAME_BYTES`] of library names, imports name none.
 fn import_table<'s>(
     slots: &[Slot],
     symbols: impl Iterator<Item = (&'s str, Option<&'s str>)>,
@@ -149,12 +150,18 @@ fn import_table<'s>(
         first.entry(slot.name.as_str()).or_insert(slot.slot);
     }
     let mut seen = HashSet::new();
+    let mut libraries = limits::NAME_BYTES;
     symbols
         .filter(|&(name, _)| !name.is_empty() && seen.insert(name))
         .map(|(name, library)| Import {
             slot: first.get(name).copied(),
             name: name.to_owned(),
-            library: library.map(str::to_owned),
+            library: library
+                .filter(|library| {
+                    libraries = libraries.saturating_sub(library.len());
+                    libraries > 0
+                })
+                .map(str::to_owned),
             ordinal: None,
             delayed: false,
         })
@@ -204,5 +211,26 @@ mod tests {
                 .functions
                 .is_empty()
         );
+    }
+
+    /// Imports that all come from one library with a long name copy it no
+    /// more often than the names budget allows; the rest keep their names.
+    #[test]
+    fn library_names_are_bounded() {
+        let library = "L".repeat(limits::NAME_LEN);
+        let names: Vec<String> = (0..20_000).map(|i| i.to_string()).collect();
+        let imports = import_table(
+            &[],
+            names
+                .iter()
+                .map(|name| (name.as_str(), Some(library.as_str()))),
+        );
+        assert_eq!(imports.len(), names.len());
+        let copied: usize = imports
+            .iter()
+            .filter_map(|import| import.library.as_ref())
+            .map(String::len)
+            .sum();
+        assert!(copied > 0 && copied <= limits::NAME_BYTES, "{copied}");
     }
 }

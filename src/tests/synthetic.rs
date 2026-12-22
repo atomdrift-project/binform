@@ -686,3 +686,98 @@ fn jump_table_cases_spend_the_budget() {
         "{found} cases, truncated {truncated}"
     );
 }
+
+/// Functions that all run into the same code repeat its references: they
+/// stop at the references that much code could make, and say so.
+#[test]
+fn overlapping_functions_keep_bounded_references() {
+    const FUNCTIONS: usize = 64;
+    const BRANCHES: usize = 10_000;
+    let mut code = Vec::new();
+    for i in 0..FUNCTIONS {
+        // jmp to the shared code, past the jumps after this one.
+        let over = u32::try_from((FUNCTIONS - i - 1) * 5).unwrap_or(0);
+        code.push(0xe9);
+        code.extend(over.to_le_bytes());
+    }
+    code.extend([0x74, 0x7f].repeat(BRANCHES)); // je +0x7f
+    code.extend([0xc3; 0x100]);
+    let seeds = (0..FUNCTIONS as u64)
+        .map(|i| entry(0x1000 + 5 * i))
+        .collect();
+    let image = image(Arch::X86_64, vec![segment(0x1000, &code, true)], seeds);
+    let recovery = super::recover(&image);
+    let refs: usize = recovery.functions.iter().map(|f| f.refs.len()).sum();
+    assert!(recovery.truncated);
+    assert!(recovery.functions.len() > 1);
+    // At most one function's references past the bound.
+    assert!(refs < (1 << 16) + 2 * BRANCHES, "{refs} references");
+}
+
+/// Jumps that share one full table repeat its cases: they are references
+/// too, and bounded with the rest.
+#[test]
+fn shared_table_cases_are_bounded_references() {
+    const JUMPS: u64 = 2_000;
+    let mut code = Vec::new();
+    for _ in 0..JUMPS {
+        code.extend([0x74, 7]); // je to the next one
+        code.extend([0xff, 0x24, 0xc5, 0, 0, 0x10, 0]); // jmp [rax*8 + 0x100000]
+    }
+    code.push(0xc3);
+    let table: Vec<u8> = (0..512_u64)
+        .flat_map(|i| (0x1000 + 9 * i).to_le_bytes())
+        .collect();
+    let image = image(
+        Arch::X86_64,
+        vec![
+            segment(0x1000, &code, true),
+            segment(0x10_0000, &table, false),
+        ],
+        vec![entry(0x1000)],
+    );
+    let recovery = super::recover(&image);
+    let refs = function(&recovery.functions, 0x1000).refs.len();
+    assert!(recovery.truncated);
+    assert!(refs > 512 && refs < (1 << 16) + 2 * 2_000, "{refs}");
+}
+
+/// Thunks that all jump through one import's slot take its name only as
+/// often as the budget of name bytes allows.
+#[test]
+fn thunk_names_are_bounded() {
+    const THUNKS: u64 = 20_000;
+    let mut code = Vec::new();
+    for i in 0..THUNKS {
+        // jmp [rip + d], through the slot at 0x100000.
+        let next = 0x1000 + 6 * (i + 1);
+        code.extend([0xff, 0x25]);
+        code.extend(u32::try_from(0x10_0000 - next).unwrap_or(0).to_le_bytes());
+    }
+    let mut image = image(
+        Arch::X86_64,
+        vec![segment(0x1000, &code, true)],
+        (0..THUNKS).map(|i| entry(0x1000 + 6 * i)).collect(),
+    );
+    let name = "n".repeat(4096);
+    image.imports = vec![crate::Import {
+        name: name.clone(),
+        slot: Some(0x10_0000),
+        ..Default::default()
+    }];
+    image.slots = vec![Slot {
+        slot: 0x10_0000,
+        name,
+        import: None,
+    }];
+    image.index_slots();
+    let recovery = super::recover(&image);
+    assert_eq!(recovery.functions.len() as u64, THUNKS);
+    let copied: usize = recovery
+        .functions
+        .iter()
+        .filter_map(|f| f.name.as_ref())
+        .map(String::len)
+        .sum();
+    assert!(copied > 0 && copied <= 32 << 20, "{copied} bytes of names");
+}

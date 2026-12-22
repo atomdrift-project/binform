@@ -257,6 +257,9 @@ fn tables(bytes: &[u8], macho: &MachO, slots: &[Slot]) -> Tables {
         .map(|(offset, size)| macho::exports_trie(file_range(bytes, offset, size)))
         .unwrap_or_default();
     let mut seen = HashSet::new();
+    // Every re-export may name one library with a long name: the table ends
+    // where its forwards spend the budget.
+    let mut forwards = limits::NAME_BYTES;
     let exports = symbols
         .iter()
         .filter(external)
@@ -288,6 +291,10 @@ fn tables(bytes: &[u8], macho: &MachO, slots: &[Slot]) -> Tables {
             }
         }))
         .filter(|&(name, _, _)| seen.insert(name))
+        .take_while(|(_, _, forward)| {
+            forwards = forwards.saturating_sub(forward.as_ref().map_or(0, String::len));
+            forwards > 0
+        })
         .map(|(name, addr, forward)| Export {
             name: name.to_owned(),
             // An object's first function is at address zero.

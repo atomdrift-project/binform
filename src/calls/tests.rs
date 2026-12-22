@@ -1019,3 +1019,25 @@ fn mips_o32_syscall_recovers_number_and_args() {
     assert_eq!(bin.syscall(4183), Some("socket"));
     assert_eq!(sock.args, [Value::Int(2), Value::Int(3), Value::Int(1)]);
 }
+
+/// Syscalls two bytes apart that all pass the same pointers are each
+/// recorded, their arguments only while the memory for them lasts.
+#[test]
+fn repeated_arguments_are_bounded() {
+    const SYSCALLS: usize = 200_000;
+    let mut bytes = Vec::new();
+    for lea in [[0x48, 0x8d, 0x3d], [0x48, 0x8d, 0x35], [0x48, 0x8d, 0x15]] {
+        bytes.extend(lea); // lea rdi / rsi / rdx, [rip + 0x100]
+        bytes.extend(0x100_u32.to_le_bytes());
+    }
+    bytes.extend([0x0f, 0x05].repeat(SYSCALLS));
+    bytes.push(0xc3);
+    let size = bytes.len() as u64;
+    let bin = image(Arch::X86_64, 0x40_0000, bytes);
+    let calls = calls(&bin, &one(0x40_0000, size, Vec::new()));
+    assert_eq!(calls.len(), SYSCALLS);
+    assert_eq!(calls[0].args.len(), 3);
+    assert!(calls[SYSCALLS - 1].args.is_empty());
+    let memory: usize = calls.iter().map(super::footprint).sum();
+    assert!(memory <= super::LEAST_ARGS, "{memory} bytes");
+}

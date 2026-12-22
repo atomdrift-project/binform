@@ -107,6 +107,21 @@ fn c_names(name: &str) -> [&str; 2] {
     [name, name.strip_prefix('_').unwrap_or(name)]
 }
 
+/// The least references recovery keeps before it stops; past this, as many
+/// as there are bytes of code. A real binary makes one every ten bytes or
+/// so, but functions that overlap repeat each other's, and jumps that share
+/// a table repeat its cases: a small file could claim gigabytes of them.
+const LEAST_REFS: usize = 1 << 16;
+
+/// Register values kept for a function's blocks still to walk. Blocks past
+/// it start knowing none, as landing pads do: a run of short branches would
+/// else copy every register's value for each two bytes of code.
+const PENDING_VALUES: usize = 1 << 20;
+
+/// Name bytes copied from imports to the thunks that reach them: every
+/// thunk may jump through the slot of one import with a long name.
+const THUNK_NAME_BYTES: usize = 32 << 20;
+
 /// Whether `name` is a function that never returns.
 fn never_returns(name: &str) -> bool {
     c_names(name).iter().any(|name| NORETURN.contains(name))
@@ -145,6 +160,7 @@ pub(crate) fn recover(image: &Binary<'_>, limits: &Limits) -> (Recovery, Vec<Det
         decoder: Decoder::new(image, arch),
         budget: limits.instructions,
         table_entries: limits.table_entries,
+        refs: LEAST_REFS,
         truncated: false,
         entries: BTreeMap::new(),
         imports: image
@@ -163,6 +179,13 @@ pub(crate) fn recover(image: &Binary<'_>, limits: &Limits) -> (Recovery, Vec<Det
         explored: HashSet::new(),
         extents: HashMap::new(),
     };
+    // Each byte once, however many segments claim it.
+    work.refs = work
+        .memory
+        .spans()
+        .filter(|span| span.executable)
+        .fold(0, |code: usize, span| code.saturating_add(span.bytes.len()))
+        .max(LEAST_REFS);
     for extent in &image.extents {
         if extent.start < extent.end {
             let end = work.extents.entry(extent.start).or_insert(extent.end);
@@ -298,6 +321,7 @@ pub(crate) fn recover(image: &Binary<'_>, limits: &Limits) -> (Recovery, Vec<Det
             names.insert(seed.addr, name);
         }
     }
+    let mut thunk_names = THUNK_NAME_BYTES;
     for (function, detail) in &mut functions {
         detail.found = work
             .entries
@@ -309,6 +333,7 @@ pub(crate) fn recover(image: &Binary<'_>, limits: &Limits) -> (Recovery, Vec<Det
             .copied()
             .or_else(|| {
                 let (_, import) = image.import(detail.thunk?)?;
+                thunk_names = thunk_names.checked_sub(import.name.len())?;
                 Some(import.name.as_str())
             })
             .map(str::to_owned);
@@ -442,6 +467,8 @@ struct Work<'a> {
     /// Instructions left to decode.
     budget: usize,
     table_entries: usize,
+    /// References left to keep.
+    refs: usize,
     truncated: bool,
     /// Function starts known so far, and how each was found.
     entries: BTreeMap<u64, Found>,
@@ -482,6 +509,8 @@ struct Walk {
     /// Block starts still to walk, with the register values on the path
     /// that found them.
     pending: Vec<(u64, Tracker)>,
+    /// Register values `pending` holds, at most [`PENDING_VALUES`].
+    values: usize,
     refs: Vec<Ref>,
     /// The code addresses `refs` reach, to ask of in constant time.
     referenced: HashSet<u64>,
@@ -504,6 +533,7 @@ impl Walk {
             insns: BTreeMap::new(),
             leaders: BTreeSet::from([entry]),
             pending: Vec::new(),
+            values: 0,
             refs: Vec::new(),
             referenced: HashSet::new(),
             calls: Vec::new(),
@@ -1032,6 +1062,7 @@ impl<'a> Work<'a> {
         let mut cursor = entry;
         loop {
             while let Some((start, tracker)) = walk.pending.pop() {
+                walk.values = walk.values.saturating_sub(tracker.len());
                 self.walk_block(&mut walk, start, tracker);
             }
             // After a jump to targets not known, code the unwind table gives
@@ -1277,11 +1308,13 @@ impl<'a> Work<'a> {
                 // Each case is a reference and a block to queue: charged as
                 // an instruction, so a table read by one jump costs what
                 // its cases would.
-                if targets.len() > self.budget {
-                    targets.truncate(self.budget);
+                let room = self.budget.min(self.refs);
+                if targets.len() > room {
+                    targets.truncate(room);
                     self.truncated = true;
                 }
                 self.budget = self.budget.saturating_sub(targets.len());
+                self.refs = self.refs.saturating_sub(targets.len());
                 walk.cases
                     .insert(addr, u32::try_from(targets.len()).unwrap_or(u32::MAX));
                 if targets.is_empty() {
@@ -1332,7 +1365,14 @@ impl<'a> Work<'a> {
     fn reach(&self, walk: &mut Walk, to: u64, tracker: &Tracker) {
         let local = to == walk.entry || !self.entries.contains_key(&to);
         if local && self.memory.is_code(to) && walk.leaders.insert(to) {
-            walk.pending.push((to, tracker.clone()));
+            let values = walk.values.saturating_add(tracker.len());
+            let tracker = if values <= PENDING_VALUES {
+                walk.values = values;
+                tracker.clone()
+            } else {
+                Tracker::new(self.decoder.address_width())
+            };
+            walk.pending.push((to, tracker));
         }
     }
 
@@ -1344,22 +1384,21 @@ impl<'a> Work<'a> {
         let Some(table) = tracker.jump(flow) else {
             return Vec::new();
         };
-        let mut targets = table.targets(&self.memory, self.table_entries);
-        if !table.bounded() {
-            let crosses = |to: u64| {
-                let (low, high) = (addr.min(to), addr.max(to));
-                low < high
-                    && self
-                        .entries
-                        .range(low.wrapping_add(1)..=high)
-                        .next()
-                        .is_some()
-            };
-            if let Some(end) = targets.iter().position(|&to| crosses(to)) {
-                targets.truncate(end);
-            }
-        }
-        targets
+        let crosses = |to: u64| {
+            let (low, high) = (addr.min(to), addr.max(to));
+            low < high
+                && self
+                    .entries
+                    .range(low.wrapping_add(1)..=high)
+                    .next()
+                    .is_some()
+        };
+        // Read no further than the end: entries past it come out of no
+        // budget.
+        table
+            .targets(&self.memory, self.table_entries)
+            .take_while(|&to| table.bounded() || !crosses(to))
+            .collect()
     }
 
     /// The function `walk` explored, from its instructions.
@@ -1377,6 +1416,10 @@ impl<'a> Work<'a> {
             .map(|(&addr, insn)| addr.saturating_add(u64::from(insn.len)))
             .max()
             .unwrap_or(entry);
+        // Cases were counted as the walk read them.
+        let refs = walk.refs.iter().filter(|r| r.kind != RefKind::Case).count();
+        self.truncated |= refs > self.refs;
+        self.refs = self.refs.saturating_sub(refs);
         walk.refs.sort_by_key(|r| (r.from, r.addr()));
         // The references outlive the walk, in the recovery returned: not the
         // room their vector grew to.

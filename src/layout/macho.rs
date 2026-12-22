@@ -484,16 +484,18 @@ pub(super) fn exports_trie(trie: &[u8]) -> Vec<(String, Exported)> {
         };
         let mut at = children.saturating_add(1);
         for _ in 0..count {
-            let Some(len) = trie
-                .get(at..)
-                .and_then(|rest| rest.iter().position(|&b| b == 0))
-            else {
-                break;
-            };
+            let rest = trie.get(at..).unwrap_or_default();
+            let end = rest.iter().position(|&b| b == 0);
+            // An edge that never ends is scanned to the trie's end, and
+            // spends what that costs: many nodes may lead to it.
+            let len = end.unwrap_or(rest.len());
             let Some(left) = budget.checked_sub(len) else {
                 return out;
             };
             budget = left;
+            if end.is_none() {
+                break;
+            }
             let edge = trie.get(at..at.saturating_add(len)).unwrap_or_default();
             at = at.saturating_add(len).saturating_add(1);
             let Some(child) = read::uleb128(trie, &mut at) else {
@@ -1043,5 +1045,44 @@ mod tests {
         let found = exports_trie(&trie);
         assert!(found.len() > 1000);
         assert!(found.iter().all(|(name, _)| name.len() <= limits::NAME_LEN));
+    }
+
+    /// Thousands of nodes in a long run without a NUL, where no edge ends:
+    /// each looks for one, and together they look at no more bytes than the
+    /// names budget holds.
+    #[test]
+    fn edges_that_never_end_spend_the_budget() {
+        const LEAVES: usize = 20_000;
+        const GROUP: usize = 100;
+        let byte = |value: usize| u8::try_from(value).unwrap_or_else(|e| panic!("{e}"));
+        let leb = |value: usize| {
+            [
+                0x80 | byte(value & 0x7f),
+                0x80 | byte(value >> 7 & 0x7f),
+                0x80 | byte(value >> 14 & 0x7f),
+                byte(value >> 21 & 0x7f),
+            ]
+        };
+        let edge = |i: usize, child: usize| {
+            let mut edge = vec![byte(1 + i), 0];
+            edge.extend(leb(child));
+            edge
+        };
+        // The root's groups of a hundred edges, each to a byte of the run.
+        let (groups, size) = (LEAVES / GROUP, 2 + 6 * GROUP);
+        let first = 2 + 6 * groups;
+        let run = first + groups * size;
+        let mut trie = vec![0, byte(groups)];
+        trie.extend((0..groups).flat_map(|i| edge(i, first + i * size)));
+        for group in 0..groups {
+            trie.extend([0, byte(GROUP)]);
+            trie.extend((0..GROUP).flat_map(|i| edge(i, run + group * GROUP + i)));
+        }
+        assert_eq!(trie.len(), run);
+        trie.resize(run + (4 << 20), 1);
+        let start = std::time::Instant::now();
+        let found = exports_trie(&trie);
+        assert!(!found.is_empty() && found.len() < 100, "{}", found.len());
+        assert!(start.elapsed().as_secs() < 5);
     }
 }
