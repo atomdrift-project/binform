@@ -290,7 +290,8 @@ fn tables(bytes: &[u8], macho: &MachO, slots: &[Slot]) -> Tables {
         .filter(|&(name, _, _)| seen.insert(name))
         .map(|(name, addr, forward)| Export {
             name: name.to_owned(),
-            addr: (addr != 0).then_some(addr),
+            // An object's first function is at address zero.
+            addr: forward.is_none().then_some(addr),
             forward,
         })
         .collect();
@@ -333,6 +334,39 @@ mod tests {
 
     /// A compact unwind table: two first-level entries (the second the
     /// sentinel) and the run of LSDA entries between them.
+    /// An object's sections start at address zero, and so does its first
+    /// function: that is an address, not the lack of one.
+    #[test]
+    fn an_export_at_address_zero_keeps_it() {
+        let mut file = Vec::new();
+        let mut words = |words: &[u32]| {
+            for word in words {
+                file.extend_from_slice(&word.to_le_bytes());
+            }
+        };
+        // mach_header_64: arm64, MH_OBJECT, two commands.
+        words(&[0xfeed_facf, 0x0100_000c, 0, 1, 2, 152 + 24, 0, 0]);
+        // LC_SEGMENT_64, unnamed: address 0, eight bytes at offset 208.
+        words(&[0x19, 152, 0, 0, 0, 0, 0, 0, 8, 0, 208, 0, 8, 0, 7, 7, 1, 0]);
+        // Its section, `__text,__TEXT`.
+        words(&[0x6574_5f5f, 0x7478, 0, 0]);
+        words(&[0, 0, 0, 0, 0, 0, 8, 0, 208, 2, 0, 0, 0x8000_0400, 0, 0, 0]);
+        // LC_SYMTAB: two symbols at 216, their names at 248.
+        words(&[0x2, 24, 216, 2, 248, 7]);
+        // Two `ret`s, then `_a` at 0 and `_b` at 4 in section 1.
+        words(&[0xd65f_03c0, 0xd65f_03c0]);
+        words(&[1, 0x010f, 0, 0, 4, 0x010f, 4, 0]);
+        file.extend_from_slice(b"\0_a\0_b\0");
+
+        let binary = crate::parse(&file).expect("a minimal object");
+        let exports: Vec<_> = binary
+            .exports()
+            .iter()
+            .map(|export| (export.name.as_str(), export.addr))
+            .collect();
+        assert_eq!(exports, [("_a", Some(0)), ("_b", Some(4))]);
+    }
+
     #[test]
     fn unwind_info_names_lsdas() {
         let words: [u32; 17] = [
