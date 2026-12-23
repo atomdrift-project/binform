@@ -1503,3 +1503,79 @@ fn layout_tables() {
         "{exports:?}"
     );
 }
+
+/// What a [`Presweep`](crate::Presweep) recovers however a caller sweeps
+/// the pieces it is offered: each at once, each a few offers late, every
+/// other one, none, or on threads of its own while the recovery runs.
+fn swept(bin: &crate::Binary<'_>, limits: &crate::Limits) -> [crate::Recovery; 5] {
+    let ahead = || crate::Presweep::new(bin, limits);
+    let (at_once, late, alternate, beside) = (ahead(), ahead(), ahead(), ahead());
+    let (send, pieces) = std::sync::mpsc::channel::<usize>();
+    let pieces = std::sync::Mutex::new(pieces);
+    [
+        at_once.recover(|piece| at_once.sweep(piece)),
+        late.recover(|piece| late.sweep(piece.saturating_sub(3))),
+        alternate.recover(|piece| {
+            if piece % 2 == 1 {
+                alternate.sweep(piece);
+            }
+        }),
+        ahead().recover(|_| ()),
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some(piece) = pieces.lock().ok().and_then(|next| next.recv().ok()) {
+                        beside.sweep(piece);
+                    }
+                });
+            }
+            // The threads outlive the recovery: a send cannot fail.
+            let recovery = beside.recover(|piece| send.send(piece).unwrap_or_default());
+            drop(send);
+            recovery
+        }),
+    ]
+}
+
+/// A sweep taken in pieces recovers what one pass does, on every fixture
+/// whose architecture allows pieces, under limits loose and tight: the
+/// sweep joins a piece only where the two would decode alike.
+#[test]
+fn a_sweep_in_pieces_recovers_the_same_functions() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".zst") && !name.ends_with(".json.zst"))
+        .collect();
+    names.sort();
+    let mut in_pieces = 0;
+    for name in names {
+        let data = read_zst(&dir.join(&name));
+        let Ok(bin) = crate::parse(&data) else {
+            continue;
+        };
+        let tight = [
+            crate::Limits::DEFAULT,
+            crate::Limits {
+                instructions: 50_000,
+                ..crate::Limits::DEFAULT
+            },
+            crate::Limits {
+                functions: 64,
+                ..crate::Limits::DEFAULT
+            },
+        ];
+        for limits in tight {
+            if crate::Presweep::new(&bin, &limits).pieces() < 2 {
+                continue;
+            }
+            in_pieces += 1;
+            let whole = crate::recover(&bin, &limits);
+            for found in swept(&bin, &limits) {
+                assert!(found == whole, "{name} under {limits:?}");
+            }
+        }
+    }
+    assert!(in_pieces > 20, "{in_pieces} fixtures were swept in pieces");
+}

@@ -1,10 +1,12 @@
 //! Function discovery and control-flow graphs.
 
+mod ahead;
 pub(crate) mod table;
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+pub(crate) use crate::functions::ahead::Lead;
+pub use crate::functions::ahead::Presweep;
 use crate::functions::table::Tracker;
 use crate::isa::{Decoder, Flow, Insn, Mem, Memory, Note};
 use crate::{Arch, Binary, Dest, Found, Function, Limits, Origin, Recovery, Ref, RefKind};
@@ -150,8 +152,12 @@ pub(crate) struct Detail {
 }
 
 /// Recover the functions of `image`, and each one's [`Detail`], in the same
-/// (entry) order.
-pub(crate) fn recover(image: &Binary<'_>, limits: &Limits) -> (Recovery, Vec<Detail>) {
+/// (entry) order, using what of the sweep `ahead` holds.
+pub(crate) fn recover<'a>(
+    image: &'a Binary<'_>,
+    limits: &Limits,
+    ahead: Option<Lead<'_, 'a>>,
+) -> (Recovery, Vec<Detail>) {
     let Some(arch) = image.arch else {
         return (Recovery::default(), Vec::new());
     };
@@ -223,7 +229,8 @@ pub(crate) fn recover(image: &Binary<'_>, limits: &Limits) -> (Recovery, Vec<Det
     for seed in &image.seeds {
         work.add_entry(seed.addr, Found::from(&seed.origin), limits.functions);
     }
-    work.sweep(limits.functions);
+    // The sweep keeps `ahead`, and drops it when it is over.
+    work.sweep(limits.functions, ahead);
 
     let mut functions = Vec::new();
     let mut runs = Runs::default();
@@ -503,7 +510,7 @@ struct Work<'a> {
 struct Walk {
     entry: u64,
     /// Every instruction decoded, by address.
-    insns: BTreeMap<u64, Decoded>,
+    insns: Insns,
     /// Block starts.
     leaders: BTreeSet<u64>,
     /// Block starts still to walk, with the register values on the path
@@ -530,7 +537,7 @@ impl Walk {
     fn new(entry: u64) -> Self {
         Self {
             entry,
-            insns: BTreeMap::new(),
+            insns: Insns::default(),
             leaders: BTreeSet::from([entry]),
             pending: Vec::new(),
             values: 0,
@@ -603,6 +610,107 @@ impl From<&Insn> for Decoded {
             exit,
             falls: insn.falls,
         }
+    }
+}
+
+/// The instructions one function's walk decoded, by address. A walk decodes
+/// each instruction where the last ended, so they are kept a page of 64
+/// addresses at a time, each in the place its address gives it: while the
+/// walk stays on a page, an instruction is asked for and kept without a
+/// search. A page takes the room its span of one-byte instructions would in
+/// a map by address, so no input makes these take more than that map could.
+#[derive(Default)]
+struct Insns {
+    /// Page number, an address over 64, -> where the page is in `pages`.
+    /// Every page holds an instruction.
+    index: BTreeMap<u64, usize>,
+    pages: Vec<Page>,
+    /// The page an instruction was last kept on, and where it is.
+    last: Option<(u64, usize)>,
+}
+
+/// The instructions at 64 addresses in a row.
+struct Page {
+    /// Bit `n` is set when an instruction is at place `n`.
+    held: u64,
+    insns: [Decoded; 64],
+}
+
+impl Page {
+    /// The instructions at places `held` has a bit for, with the address of
+    /// each on the page that starts at `base`, lowest first.
+    fn iter(&self, base: u64, mut held: u64) -> impl Iterator<Item = (u64, Decoded)> + '_ {
+        std::iter::from_fn(move || {
+            let place = held.trailing_zeros();
+            // Clears the lowest bit set.
+            held &= held.checked_sub(1)?;
+            let insn = self.insns.get(usize::try_from(place).ok()?)?;
+            Some((base | u64::from(place), *insn))
+        })
+    }
+}
+
+impl Insns {
+    /// Where page `number` is in `pages`, if any instruction is on it.
+    fn page(&self, number: u64) -> Option<&Page> {
+        let at = match self.last {
+            Some((last, at)) if last == number => at,
+            _ => *self.index.get(&number)?,
+        };
+        self.pages.get(at)
+    }
+
+    /// Whether an instruction was kept at `addr`.
+    fn contains(&self, addr: u64) -> bool {
+        self.page(addr >> 6)
+            .is_some_and(|page| page.held & (1 << (addr & 63)) != 0)
+    }
+
+    /// Keep `insn` as the instruction at `addr`.
+    fn insert(&mut self, addr: u64, insn: Decoded) {
+        let number = addr >> 6;
+        let at = match self.last {
+            Some((last, at)) if last == number => at,
+            _ => *self.index.entry(number).or_insert_with(|| {
+                // `held` says which places count: the rest hold anything.
+                self.pages.push(Page {
+                    held: 0,
+                    insns: [insn; 64],
+                });
+                self.pages.len().saturating_sub(1)
+            }),
+        };
+        self.last = Some((number, at));
+        let Some(page) = self.pages.get_mut(at) else {
+            return;
+        };
+        page.held |= 1 << (addr & 63);
+        if let Some(slot) = page.insns.get_mut(usize::try_from(addr & 63).unwrap_or(0)) {
+            *slot = insn;
+        }
+    }
+
+    /// Every instruction and its address, in address order.
+    fn iter(&self) -> impl Iterator<Item = (u64, Decoded)> + '_ {
+        self.index
+            .iter()
+            .filter_map(|(&number, &at)| Some((number, self.pages.get(at)?)))
+            .flat_map(|(number, page)| page.iter(number << 6, page.held))
+    }
+
+    /// The last instruction at or before `addr`, and its address.
+    fn at_or_before(&self, addr: u64) -> Option<(u64, Decoded)> {
+        let number = addr >> 6;
+        self.index.range(..=number).rev().find_map(|(&page, &at)| {
+            // On the page of `addr`, only the places up to its own.
+            let places = if page == number {
+                u64::MAX >> (!addr & 63)
+            } else {
+                u64::MAX
+            };
+            let page_at = self.pages.get(at)?;
+            page_at.iter(page << 6, page_at.held & places).last()
+        })
     }
 }
 
@@ -716,7 +824,7 @@ impl<'a> Work<'a> {
     /// with it.) Windows of bytes as random as compressed or encrypted data
     /// (a packer's payload kept in `.text`) are skipped: what decodes there
     /// is noise, and its calls go nowhere real.
-    fn sweep(&mut self, most: usize) {
+    fn sweep(&mut self, most: usize, mut ahead: Option<Lead<'_, 'a>>) {
         // Each byte once, however many segments claim it.
         let segments: Vec<(u64, &[u8])> = self
             .memory
@@ -730,14 +838,21 @@ impl<'a> Work<'a> {
             }
         }
         for (base, bytes) in segments {
-            if !self.sweep_segment(base, bytes, most) {
+            if !self.sweep_segment(base, bytes, most, ahead.as_mut()) {
                 return;
             }
         }
     }
 
-    /// Sweep the code segment at `base`; false when the budget ran out.
-    fn sweep_segment(&mut self, base: u64, bytes: &'a [u8], most: usize) -> bool {
+    /// Sweep the code segment at `base`, taking what pieces of it `ahead`
+    /// holds; false when the budget ran out.
+    fn sweep_segment(
+        &mut self,
+        base: u64,
+        bytes: &'a [u8],
+        most: usize,
+        mut ahead: Option<&mut Lead<'_, 'a>>,
+    ) -> bool {
         let step = usize::try_from(self.decoder.alignment()).unwrap_or(1);
         let mode = self.decoder.sweep_mode();
         // Pools found in a pass before this one (sets whose literals sit
@@ -754,16 +869,34 @@ impl<'a> Work<'a> {
         // frame (one nothing calls, in a static binary). Only on sets with
         // pools, whose frames are distinctive.
         let mut after_end = false;
+        // The piece swept ahead that the sweep is in, until it joins it, and
+        // how many pieces it has asked for.
+        let (mut piece, mut asked) = (None, 0_usize);
         while let Some(rest) = bytes.get(offset..).filter(|rest| !rest.is_empty()) {
-            if offset / WINDOW != window {
-                window = offset / WINDOW;
-                let start = window.saturating_mul(WINDOW);
-                let end = start.saturating_add(WINDOW);
-                if bytes.get(start..end).is_some_and(random) {
-                    offset = end;
-                    self.decoder.reset();
-                    continue;
+            if let Some(ahead) = ahead.as_deref_mut()
+                && offset / ahead::PIECE >= asked
+            {
+                asked = (offset / ahead::PIECE).saturating_add(1);
+                piece = ahead.take(base, bytes, offset);
+            }
+            // Where a piece's decoder was clean and this one is, the two
+            // decode alike from here on: take what the piece found.
+            if let Some(decoded) = piece.as_ref().and_then(|held| held.decoded_from(offset))
+                && self.decoder.clean()
+                && self.budget >= decoded
+                && let Some(swept) = piece.take()
+            {
+                self.budget = self.budget.saturating_sub(decoded);
+                for &(start, how) in swept.seeds_from(offset) {
+                    self.add_entry(start, how, most);
                 }
+                (offset, window, self.decoder) = (swept.end, swept.window, swept.decoder);
+                continue;
+            }
+            if let Some(end) = past_random(bytes, offset, &mut window) {
+                offset = end;
+                self.decoder.reset();
+                continue;
             }
             let addr = base.wrapping_add(offset as u64) | mode;
             // A literal-pool word: skip it as data, the way code after it
@@ -793,7 +926,10 @@ impl<'a> Work<'a> {
             let Some(insn) = self.decode(rest, addr) else {
                 return false;
             };
-            self.seed_from(rest, addr, &insn, after_end, most);
+            let seeds = sweep_seeds(&self.decoder, &self.memory, rest, addr, &insn, after_end);
+            for (start, how) in seeds.into_iter().flatten() {
+                self.add_entry(start, how, most);
+            }
             after_end = (after_end && insn.pad)
                 || (!pools.is_empty() || !self.pools.is_empty())
                     && matches!(
@@ -805,50 +941,6 @@ impl<'a> Work<'a> {
             offset = offset.saturating_add(len);
         }
         true
-    }
-
-    /// The function starts the sweep finds at `insn`, at `addr`, whose
-    /// bytes start `code`: a frame set up where one may start (after the
-    /// end of a block, when `after_end`), a direct call, or a direct jump to
-    /// code that sets up a frame.
-    fn seed_from(&mut self, code: &[u8], addr: u64, insn: &Insn, after_end: bool, most: usize) {
-        if let Some(entry) = self.decoder.entry_of(code, addr) {
-            self.add_entry(entry, Found::SWEEP, most);
-        } else if (after_end || self.decoder.calls_open_frames())
-            && addr.is_multiple_of(self.decoder.function_alignment())
-            && self.decoder.starts_frame(code)
-        {
-            self.add_entry(addr, Found::SWEEP, most);
-        }
-        let frames = |work: &Self, target| {
-            work.memory
-                .code(target)
-                .is_some_and(|code| work.decoder.starts_frame(code))
-        };
-        // A small negative integer in a literal pool decodes as a call a
-        // few bytes back (Arm's `0xfbfffffc`, `blx` six bytes back): no
-        // function calls just behind itself. (A call to itself is `bl .`, a
-        // weak symbol left unresolved; a call just ahead may be real: musl's
-        // `_start` calls the `_start_c` that follows it.) The sweep reads
-        // one Arm mode; a call into the other (a `blx` from A32) is more
-        // often a data word (`0xfafafafa`) than code, and a walk follows the
-        // real ones.
-        let here = addr & !1;
-        let near = |target: u64| target < here && here.wrapping_sub(target) <= NEAR_BEHIND;
-        let mode = self.decoder.sweep_mode();
-        match insn.flow {
-            Flow::Call(target)
-                if (!self.decoder.calls_open_frames() || frames(self, target))
-                    && !near(target)
-                    && target & 1 == mode =>
-            {
-                self.add_entry(target, Found::SWEEP, most);
-            }
-            Flow::Jump(target) if !self.decoder.frames_late() && frames(self, target) => {
-                self.add_entry(target, Found::TAIL_CALL, most);
-            }
-            _ => {}
-        }
     }
 
     /// The import slot the code at `addr` does nothing but jump through.
@@ -1102,10 +1194,9 @@ impl<'a> Work<'a> {
         };
         let (mut from, mut next_start) = ahead(self, addr);
         loop {
-            // One search finds whether `addr` was walked and where it goes.
-            let Entry::Vacant(slot) = walk.insns.entry(addr) else {
+            if walk.insns.contains(addr) {
                 return;
-            };
+            }
             if addr < from || next_start < addr {
                 (from, next_start) = ahead(self, addr);
             }
@@ -1131,7 +1222,7 @@ impl<'a> Work<'a> {
             let Some(insn) = self.decode(bytes, addr) else {
                 return;
             };
-            slot.insert(Decoded::from(&insn));
+            walk.insns.insert(addr, Decoded::from(&insn));
             // Padding after a call that never returns runs into nothing.
             if !insn.pad {
                 falls = insn.falls || matches!(insn.flow, Flow::Next | Flow::Branch(_));
@@ -1404,16 +1495,17 @@ impl<'a> Work<'a> {
     /// The function `walk` explored, from its instructions.
     fn finish(&mut self, mut walk: Walk) -> Explored {
         let entry = walk.entry;
-        let (blocks, edges, exits) = self.graph(&walk);
+        // In address order, once: the pages are sparse.
+        let insns: Vec<(u64, Decoded)> = walk.insns.iter().collect();
+        let (blocks, edges, exits) = self.graph(&walk, &insns);
         // McCabe's: edges - blocks + 2 per exit, as a count.
         let complexity = u64::from(edges)
             .saturating_add(2 * u64::from(exits))
             .saturating_sub(u64::from(blocks));
-        let low = walk.insns.keys().next().copied().unwrap_or(entry);
-        let high = walk
-            .insns
+        let low = insns.first().map_or(entry, |&(addr, _)| addr);
+        let high = insns
             .iter()
-            .map(|(&addr, insn)| addr.saturating_add(u64::from(insn.len)))
+            .map(|&(addr, insn)| addr.saturating_add(u64::from(insn.len)))
             .max()
             .unwrap_or(entry);
         // Cases were counted as the walk read them.
@@ -1445,7 +1537,7 @@ impl<'a> Work<'a> {
             mains: walk.mains,
             pointers: walk.pointers,
             tails: walk.tails,
-            runs: runs(&walk.insns),
+            runs: runs(&insns),
             invalid: walk.invalid,
             unresolved: walk.unresolved,
         }
@@ -1455,17 +1547,11 @@ impl<'a> Work<'a> {
     /// function at `entry` decoded, past padding. `None` at `end`, at
     /// another function's start, and at bytes that do not decode: the
     /// unwind table was wrong, or the bytes are data.
-    fn unreached(
-        &mut self,
-        entry: u64,
-        end: u64,
-        cursor: &mut u64,
-        insns: &BTreeMap<u64, Decoded>,
-    ) -> Option<u64> {
+    fn unreached(&mut self, entry: u64, end: u64, cursor: &mut u64, insns: &Insns) -> Option<u64> {
         self.decoder.reset();
         while *cursor < end {
             let at = *cursor;
-            if let Some((&addr, insn)) = insns.range(..=at).next_back() {
+            if let Some((addr, insn)) = insns.at_or_before(at) {
                 let past = addr.saturating_add(u64::from(insn.len));
                 if past > at {
                     *cursor = past;
@@ -1489,10 +1575,9 @@ impl<'a> Work<'a> {
 
     /// Count blocks, edges and exit blocks: a block starts at each leader
     /// that was decoded and runs to its terminator or the next leader.
-    fn graph(&self, walk: &Walk) -> (u32, u32, u32) {
+    fn graph(&self, walk: &Walk, insns: &[(u64, Decoded)]) -> (u32, u32, u32) {
         let Walk {
             entry,
-            insns,
             leaders,
             ends,
             cases,
@@ -1505,7 +1590,7 @@ impl<'a> Work<'a> {
         let mut starts = leaders.iter().copied().peekable();
         let insns: Vec<(u64, Decoded, bool)> = insns
             .iter()
-            .map(|(&addr, &insn)| {
+            .map(|&(addr, insn)| {
                 while starts.next_if(|&leader| leader < addr).is_some() {}
                 (addr, insn, starts.next_if_eq(&addr).is_some())
             })
@@ -1565,9 +1650,9 @@ impl<'a> Work<'a> {
 
 /// The contiguous address ranges a function's instructions occupy. Bytes
 /// that do not decode are no instruction.
-fn runs(insns: &BTreeMap<u64, Decoded>) -> Vec<(u64, u64)> {
+fn runs(insns: &[(u64, Decoded)]) -> Vec<(u64, u64)> {
     let mut runs: Vec<(u64, u64)> = Vec::new();
-    for (&addr, insn) in insns.iter().filter(|(_, insn)| insn.exit != Exit::Invalid) {
+    for &(addr, insn) in insns.iter().filter(|(_, insn)| insn.exit != Exit::Invalid) {
         let end = addr.saturating_add(u64::from(insn.len));
         match runs.last_mut() {
             Some(last) if last.1 >= addr => last.1 = last.1.max(end),
@@ -1577,6 +1662,69 @@ fn runs(insns: &BTreeMap<u64, Decoded>) -> Vec<(u64, u64)> {
     // Kept with the recovery, for the walk over calls.
     runs.shrink_to_fit();
     runs
+}
+
+/// The function starts the sweep finds at `insn`, at `addr`, whose bytes
+/// start `code`, and how each was found: a frame set up where one may start
+/// (after the end of a block, when `after_end`), a direct call, or a direct
+/// jump to code that sets up a frame.
+fn sweep_seeds(
+    decoder: &Decoder<'_>,
+    memory: &Memory<'_>,
+    code: &[u8],
+    addr: u64,
+    insn: &Insn,
+    after_end: bool,
+) -> [Option<(u64, Found)>; 2] {
+    let start = if let Some(entry) = decoder.entry_of(code, addr) {
+        Some((entry, Found::SWEEP))
+    } else {
+        ((after_end || decoder.calls_open_frames())
+            && addr.is_multiple_of(decoder.function_alignment())
+            && decoder.starts_frame(code))
+        .then_some((addr, Found::SWEEP))
+    };
+    let frames = |target| {
+        memory
+            .code(target)
+            .is_some_and(|code| decoder.starts_frame(code))
+    };
+    // A small negative integer in a literal pool decodes as a call a few
+    // bytes back (Arm's `0xfbfffffc`, `blx` six bytes back): no function
+    // calls just behind itself. (A call to itself is `bl .`, a weak symbol
+    // left unresolved; a call just ahead may be real: musl's `_start` calls
+    // the `_start_c` that follows it.) The sweep reads one Arm mode; a call
+    // into the other (a `blx` from A32) is more often a data word
+    // (`0xfafafafa`) than code, and a walk follows the real ones.
+    let here = addr & !1;
+    let near = |target: u64| target < here && here.wrapping_sub(target) <= NEAR_BEHIND;
+    let target = match insn.flow {
+        Flow::Call(target)
+            if (!decoder.calls_open_frames() || frames(target))
+                && !near(target)
+                && target & 1 == decoder.sweep_mode() =>
+        {
+            Some((target, Found::SWEEP))
+        }
+        Flow::Jump(target) if !decoder.frames_late() && frames(target) => {
+            Some((target, Found::TAIL_CALL))
+        }
+        _ => None,
+    };
+    [start, target]
+}
+
+/// Where a sweep at `offset` of `bytes` goes on when it has just entered a
+/// window as random as compressed or encrypted data: the window's end.
+/// `window` is the one last judged.
+fn past_random(bytes: &[u8], offset: usize, window: &mut usize) -> Option<usize> {
+    if offset / WINDOW == *window {
+        return None;
+    }
+    *window = offset / WINDOW;
+    let start = window.saturating_mul(WINDOW);
+    let end = start.saturating_add(WINDOW);
+    bytes.get(start..end).is_some_and(random).then_some(end)
 }
 
 /// The bytes the sweep judges a window at a time.
@@ -1628,5 +1776,57 @@ mod tests {
             .take(WINDOW)
             .collect();
         assert!(!random(&code));
+    }
+
+    /// Instructions kept at addresses in no order, close together and far
+    /// apart, at both ends of the address space and on both sides of page
+    /// ends: each kept under its length, to tell them apart.
+    fn kept() -> (Insns, BTreeMap<u64, u32>) {
+        let (mut insns, mut model) = (Insns::default(), BTreeMap::new());
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let bases = [0, 0x40_1000, 0x7fff_ffc0, u64::MAX - 200];
+        for len in 1..=2000_u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let addr = bases[(x % 4) as usize] + (x >> 8) % 201;
+            let insn = Decoded {
+                len,
+                exit: Exit::Next,
+                falls: false,
+            };
+            assert_eq!(insns.contains(addr), model.contains_key(&addr));
+            insns.insert(addr, insn);
+            model.insert(addr, len);
+        }
+        (insns, model)
+    }
+
+    #[test]
+    fn instructions_come_back_in_address_order() {
+        let (insns, model) = kept();
+        assert!(model.contains_key(&0) && model.contains_key(&u64::MAX));
+        let got: Vec<(u64, u32)> = insns.iter().map(|(addr, insn)| (addr, insn.len)).collect();
+        let want: Vec<(u64, u32)> = model.into_iter().collect();
+        assert_eq!(got, want);
+        assert_eq!(Insns::default().iter().count(), 0);
+    }
+
+    #[test]
+    fn the_instruction_at_or_before_an_address() {
+        let (insns, model) = kept();
+        // Every address kept, each neighbour, and some between the groups.
+        let near = model
+            .keys()
+            .flat_map(|&addr| [addr.saturating_sub(1), addr, addr.saturating_add(1)]);
+        for addr in near.chain([63, 64, 0x40_0fff, 0x7fff_ffbf, 1 << 40, u64::MAX]) {
+            let got = insns.at_or_before(addr).map(|(at, insn)| (at, insn.len));
+            let want = model
+                .range(..=addr)
+                .next_back()
+                .map(|(&at, &len)| (at, len));
+            assert_eq!(got, want, "at or before {addr:#x}");
+        }
+        assert!(Insns::default().at_or_before(u64::MAX).is_none());
     }
 }

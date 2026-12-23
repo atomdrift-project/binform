@@ -49,7 +49,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-pub use calls::{Call, Target, Value, calls};
+pub use calls::{Call, Target, Value, calls, calls_in_pieces};
+pub use functions::Presweep;
 pub use layout::{Error, parse};
 
 /// binform's version, for cache keys: a cache of its answers is stale when
@@ -913,5 +914,5 @@ impl Recovery {
 /// Recover the functions of `bin`, doing no more work than `limits` allow.
 #[must_use]
 pub fn recover(bin: &Binary<'_>, limits: &Limits) -> Recovery {
-    functions::recover(bin, limits).0
+    functions::recover(bin, limits, None).0
 }

@@ -311,6 +311,12 @@ pub(crate) trait Decode<'a> {
     /// Forget what earlier instructions left in registers.
     fn reset(&mut self);
 
+    /// Whether nothing is left in registers, as after [`reset`](Self::reset).
+    /// A decoder that cannot tell says no.
+    fn clean(&self) -> bool {
+        false
+    }
+
     /// Forget what a call may change: the registers a callee need not
     /// preserve.
     fn call(&mut self);
@@ -623,6 +629,19 @@ impl<'a> Decoder<'a> {
         each!(&mut self.isa, d => d.reset());
     }
 
+    /// Whether nothing is left in registers: two decoders that are clean
+    /// decode what follows alike.
+    pub(crate) fn clean(&self) -> bool {
+        each!(&self.isa, d => d.clean())
+    }
+
+    /// Whether a linear sweep of `arch`'s code may be taken in pieces: the
+    /// set keeps no literal pools in its code, reads no targets out of
+    /// slots, and its decoder can say when it is [`clean`](Self::clean).
+    pub(crate) const fn sweeps_in_pieces(arch: Arch) -> bool {
+        matches!(arch, Arch::X86 | Arch::X86_64 | Arch::Arm64)
+    }
+
     /// Decode the instruction at the start of `bytes`, mapped at `addr`,
     /// and carry what it leaves in registers on as [`Decode`] says.
     ///
@@ -874,6 +893,11 @@ impl<T: Copy, const N: usize> Default for Regs<T, N> {
 }
 
 impl<T: Copy, const N: usize> Regs<T, N> {
+    /// Whether no register's content is known.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
     /// What `reg` holds, if known.
     pub(crate) fn get(&self, reg: u32) -> Option<T> {
         self.0.get(usize::try_from(reg).ok()?).copied().flatten()

@@ -319,6 +319,10 @@ impl crate::isa::Decode<'_> for Decoder {
         self.state = State::default();
     }
 
+    fn clean(&self) -> bool {
+        self.state.value.is_empty() && self.state.loaded.is_empty()
+    }
+
     fn call(&mut self) {
         self.state.value.forget(VOLATILE);
         self.state.loaded.forget(VOLATILE);

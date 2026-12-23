@@ -669,7 +669,7 @@ fn jump_table_cases_spend_the_budget() {
         vec![entry(0x1000)],
     );
     let cases = |limits: &crate::Limits| {
-        let (recovery, _) = crate::functions::recover(&image, limits);
+        let (recovery, _) = crate::functions::recover(&image, limits, None);
         let jumper = recovery.function(0x1000).map_or(0, |f| {
             f.refs.iter().filter(|r| r.kind == RefKind::Case).count()
         });

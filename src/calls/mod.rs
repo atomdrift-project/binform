@@ -17,6 +17,11 @@
 //! for all functions; it skips the rest of its span (other functions' code,
 //! or data). Work is linear in what recovery decoded and the code, however
 //! many functions overlap, and records are kept one per call site.
+//!
+//! [`calls_in_pieces`] gives the same calls sooner to a caller with threads
+//! to spare: the only thing one function's walk needs of another's is which
+//! of that undecoded code it has walked, so each is walked as if none had
+//! been, and walked again in its turn where that proved wrong.
 
 mod arm;
 mod arm64;
@@ -34,6 +39,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::ops::RangeInclusive;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The most bytes read from behind a pointer argument: enough for the
 /// sockaddr structures a caller decodes, and bounded so a pointer into a huge
@@ -47,6 +54,15 @@ const ARGS_PER_CODE_BYTE: usize = 32;
 
 /// The least of that memory, for the smallest binaries.
 const LEAST_ARGS: usize = 64 << 20;
+
+/// Functions in a piece of [`calls_in_pieces`]: about a millisecond's walk.
+const PIECE: usize = 256;
+
+/// Bytes a piece takes at a time of the memory all pieces may hold: about
+/// what its calls come to, so that it takes them once or twice. Taken call
+/// by call, the count went from core to core at every call and the walks
+/// ran seven times slower on twelve threads than on one.
+const GRANT: usize = 64 << 10;
 
 /// A call or syscall, and the values of its arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,15 +133,44 @@ pub enum Value {
 /// track: every architecture but x86, x86-64, 32-bit Arm and AArch64.
 #[must_use]
 pub fn calls(bin: &Binary<'_>, funcs: &Recovery) -> Vec<Call> {
+    walked(bin, funcs, None)
+}
+
+/// What [`calls`] returns, for a caller with threads to spare.
+///
+/// The functions are cut into pieces. `spread` is told how many there are
+/// and handed what walks the piece of any number below that; it has that
+/// run for the pieces it likes, on the threads it likes, and returns when
+/// they are done. A piece it leaves out is walked here afterwards, so the
+/// calls are the same whatever it does.
+///
+/// The pieces between them take no more memory or work than [`calls`]
+/// bounds its own by; past that they stop, and the rest is walked here.
+#[must_use]
+pub fn calls_in_pieces(
+    bin: &Binary<'_>,
+    funcs: &Recovery,
+    spread: impl Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Vec<Call> {
+    walked(bin, funcs, Some(&spread))
+}
+
+/// What a caller of [`calls_in_pieces`] runs the pieces with.
+type Spread<'s> = &'s dyn Fn(usize, &(dyn Fn(usize) + Sync));
+
+/// The calls of `bin`'s `funcs`, by its architecture's tracker.
+fn walked(bin: &Binary<'_>, funcs: &Recovery, spread: Option<Spread<'_>>) -> Vec<Call> {
     let Some(arch) = bin.arch else {
         return Vec::new();
     };
     match arch {
-        Arch::X86 => run(bin, arch, funcs, x86::X86::new(32)),
-        Arch::X86_64 => run(bin, arch, funcs, x86::X86::new(64)),
-        Arch::Arm => run(bin, arch, funcs, arm::Arm::new(bin)),
-        Arch::Arm64 => run(bin, arch, funcs, arm64::Arm64::new(bin)),
-        Arch::RiscV32 | Arch::RiscV64 => run(bin, arch, funcs, riscv::RiscV::new(bin, arch)),
+        Arch::X86 => run(bin, arch, funcs, spread, || x86::X86::new(32)),
+        Arch::X86_64 => run(bin, arch, funcs, spread, || x86::X86::new(64)),
+        Arch::Arm => run(bin, arch, funcs, spread, || arm::Arm::new(bin)),
+        Arch::Arm64 => run(bin, arch, funcs, spread, || arm64::Arm64::new(bin)),
+        Arch::RiscV32 | Arch::RiscV64 => {
+            run(bin, arch, funcs, spread, || riscv::RiscV::new(bin, arch))
+        }
         Arch::Mips
         | Arch::MipsEl
         | Arch::Mips64
@@ -133,7 +178,7 @@ pub fn calls(bin: &Binary<'_>, funcs: &Recovery) -> Vec<Call> {
         | Arch::MipsR6
         | Arch::MipsR6El
         | Arch::Mips64R6
-        | Arch::Mips64R6El => run(bin, arch, funcs, mips::Mips::new(bin, arch)),
+        | Arch::Mips64R6El => run(bin, arch, funcs, spread, || mips::Mips::new(bin, arch)),
         _ => Vec::new(),
     }
 }
@@ -154,12 +199,14 @@ pub(crate) trait Tracker<'a> {
     fn step(&mut self, state: &mut State<'_>, at: usize, addr: u64) -> Step;
 }
 
-/// The calls of `bin`'s `funcs`, walked with `tracker`.
+/// The calls of `bin`'s `funcs`, walked with the trackers `tracker` makes,
+/// in pieces first where `spread` runs them.
 fn run<'a, T: Tracker<'a>>(
     bin: &'a Binary<'_>,
     arch: Arch,
     funcs: &Recovery,
-    mut tracker: T,
+    spread: Option<Spread<'_>>,
+    tracker: impl Fn() -> T + Sync,
 ) -> Vec<Call> {
     let memory = Memory::for_arch(&bin.segments, arch);
     let targets = Targets::new(bin, funcs);
@@ -168,26 +215,115 @@ fn run<'a, T: Tracker<'a>>(
         .spans()
         .filter(|span| span.executable)
         .fold(0, |code: usize, span| code.saturating_add(span.bytes.len()));
-    let mut shared = Shared::new(funcs, code);
-    for function in &funcs.functions {
-        walk(
-            &memory,
-            &targets,
-            funcs,
-            function,
-            &mut tracker,
-            &mut shared,
-        );
+    let decoded = decoded(funcs);
+    let mut shared = Shared {
+        decoded: &decoded,
+        walked: HashSet::new(),
+        found: HashMap::new(),
+        args: code.saturating_mul(ARGS_PER_CODE_BYTE).max(LEAST_ARGS),
+    };
+    let pieces: Vec<OnceLock<Vec<Found>>> = funcs
+        .functions
+        .chunks(PIECE)
+        .map(|_| OnceLock::new())
+        .collect();
+    if let Some(spread) = spread {
+        // What the pieces may take between them: the memory the calls may.
+        let room = AtomicUsize::new(shared.args);
+        spread(pieces.len(), &|piece| {
+            let functions = funcs.functions.chunks(PIECE).nth(piece);
+            let (Some(functions), Some(found)) = (functions, pieces.get(piece)) else {
+                return;
+            };
+            found.get_or_init(|| {
+                let mut tracker = tracker();
+                let mut alone = Alone {
+                    decoded: &decoded,
+                    room: &room,
+                    held: 0,
+                    found: Found::default(),
+                    spent: false,
+                };
+                let mut each = Vec::with_capacity(functions.len());
+                for function in functions {
+                    walk(&memory, &targets, funcs, function, &mut tracker, &mut alone);
+                    if alone.spent {
+                        break;
+                    }
+                    each.push(std::mem::take(&mut alone.found));
+                }
+                room.fetch_add(alone.held, Ordering::Relaxed);
+                each
+            });
+        });
+    }
+    // Room for the calls the pieces hold, made once: grown as they came, the
+    // table was copied over and over.
+    let held = pieces.iter().filter_map(OnceLock::get).flatten();
+    let held = held.map(|found| found.calls.len()).sum();
+    shared.found.reserve(held);
+    let mut tracker = tracker();
+    for (functions, piece) in funcs.functions.chunks(PIECE).zip(pieces) {
+        let mut each = piece.into_inner().unwrap_or_default().into_iter();
+        for function in functions {
+            match each.next() {
+                // Its walk met nothing an earlier function's had: this is
+                // what it would have found in its turn.
+                Some(found) if !found.adopted.iter().any(|a| shared.walked.contains(a)) => {
+                    shared.walked.extend(found.adopted);
+                    found.calls.into_iter().for_each(|c| shared.record(c));
+                }
+                _ => walk(
+                    &memory,
+                    &targets,
+                    funcs,
+                    function,
+                    &mut tracker,
+                    &mut shared,
+                ),
+            }
+        }
     }
     let mut found: Vec<Call> = shared.found.into_values().collect();
     found.sort_unstable_by_key(|call| call.addr);
     found
 }
 
+/// The code some function decoded, as sorted, disjoint ranges.
+fn decoded(funcs: &Recovery) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = funcs.runs.values().flatten().copied().collect();
+    runs.sort_unstable();
+    let mut decoded: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    for (start, end) in runs {
+        match decoded.last_mut() {
+            Some(last) if last.1 >= start => last.1 = last.1.max(end),
+            _ => decoded.push((start, end)),
+        }
+    }
+    decoded
+}
+
+/// Whether `addr` is in one of the `decoded` ranges.
+fn is_decoded(decoded: &[(u64, u64)], addr: u64) -> bool {
+    let below = decoded.partition_point(|&(start, _)| start <= addr);
+    below
+        .checked_sub(1)
+        .and_then(|i| decoded.get(i))
+        .is_some_and(|&(_, end)| addr < end)
+}
+
+/// What a walk asks and tells as it goes.
+trait Walked {
+    /// Whether the walk may step `addr`, which is not its function's code.
+    fn adopt(&mut self, addr: u64) -> bool;
+    /// Take a call the walk found.
+    fn record(&mut self, call: Call);
+}
+
 /// What the walks of a binary's functions share.
-struct Shared {
-    /// The code some function decoded, as sorted, disjoint ranges.
-    decoded: Vec<(u64, u64)>,
+struct Shared<'d> {
+    /// The code some function decoded.
+    decoded: &'d [(u64, u64)],
     /// The addresses of code no function decoded that a walk has stepped.
     walked: HashSet<u64>,
     /// The call sites found, by address.
@@ -196,36 +332,90 @@ struct Shared {
     args: usize,
 }
 
-impl Shared {
-    /// For a binary of `code` bytes of code.
-    fn new(funcs: &Recovery, code: usize) -> Self {
-        let mut runs: Vec<(u64, u64)> = funcs.runs.values().flatten().copied().collect();
-        runs.sort_unstable();
-        let mut decoded: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
-        for (start, end) in runs {
-            match decoded.last_mut() {
-                Some(last) if last.1 >= start => last.1 = last.1.max(end),
-                _ => decoded.push((start, end)),
+/// What one function's walk found on its own.
+#[derive(Default)]
+struct Found {
+    /// The addresses of code no function decoded that it stepped.
+    adopted: Vec<u64>,
+    /// Its calls, in the order it came to them.
+    calls: Vec<Call>,
+}
+
+/// A function walked as if no other had been: right when its walk steps no
+/// address an earlier function's walk adopted.
+struct Alone<'s> {
+    /// The code some function decoded.
+    decoded: &'s [(u64, u64)],
+    /// Bytes left for what all such walks hold until they are checked.
+    room: &'s AtomicUsize,
+    /// Bytes of the room this walk's piece has taken and not used.
+    held: usize,
+    found: Found,
+    /// The room ran out: what was found is not the whole of it.
+    spent: bool,
+}
+
+impl Alone<'_> {
+    /// Use `cost` bytes of the room, if they are there: of what the piece
+    /// holds, else of a [`GRANT`] more, or of what is left when that is less.
+    fn pay(&mut self, cost: usize) -> bool {
+        if self.spent {
+            return false;
+        }
+        if let Some(left) = self.held.checked_sub(cost) {
+            self.held = left;
+            return true;
+        }
+        let want = GRANT.max(cost);
+        let mut room = self.room.load(Ordering::Relaxed);
+        loop {
+            let held = self.held.saturating_add(room.min(want));
+            let Some(left) = held.checked_sub(cost) else {
+                self.spent = true;
+                return false;
+            };
+            let rest = room.saturating_sub(want);
+            let taken =
+                self.room
+                    .compare_exchange_weak(room, rest, Ordering::Relaxed, Ordering::Relaxed);
+            match taken {
+                Ok(_) => {
+                    self.held = left;
+                    return true;
+                }
+                Err(now) => room = now,
             }
         }
-        Self {
-            decoded,
-            walked: HashSet::new(),
-            found: HashMap::new(),
-            args: code.saturating_mul(ARGS_PER_CODE_BYTE).max(LEAST_ARGS),
+    }
+}
+
+impl Walked for Alone<'_> {
+    /// Any address no function decoded, as the first walk to reach it would
+    /// be told. Each costs what a byte of code brings, so that such walks
+    /// step no more of that code between them than there is code: functions
+    /// that overlap would each step all they share.
+    fn adopt(&mut self, addr: u64) -> bool {
+        let may = !is_decoded(self.decoded, addr) && self.pay(ARGS_PER_CODE_BYTE);
+        if may {
+            self.found.adopted.push(addr);
         }
+        may
     }
 
-    /// Whether a walk may step `addr`, which is not its function's code:
-    /// only when no function decoded it and no walk has stepped it, so each
-    /// such address costs one step for all walks.
+    /// Kept with its arguments while the room lasts: its turn decides what
+    /// of them stays.
+    fn record(&mut self, call: Call) {
+        if self.pay(footprint(&call).saturating_add(size_of::<Call>())) {
+            self.found.calls.push(call);
+        }
+    }
+}
+
+impl Walked for Shared<'_> {
+    /// Only when no function decoded `addr` and no walk has stepped it, so
+    /// each such address costs one step for all walks.
     fn adopt(&mut self, addr: u64) -> bool {
-        let below = self.decoded.partition_point(|&(start, _)| start <= addr);
-        let decoded = below
-            .checked_sub(1)
-            .and_then(|i| self.decoded.get(i))
-            .is_some_and(|&(_, end)| addr < end);
-        !decoded && self.walked.insert(addr)
+        !is_decoded(self.decoded, addr) && self.walked.insert(addr)
     }
 
     /// Record `call`. Recovered functions can overlap, so one instruction
@@ -282,14 +472,14 @@ fn richness(call: &Call) -> (usize, usize) {
     (known, bytes)
 }
 
-/// Walk one function's blocks, appending the calls it makes.
+/// Walk one function's blocks, telling `shared` the calls it makes.
 fn walk<'a, T: Tracker<'a>>(
     memory: &Memory<'a>,
     targets: &Targets<'_>,
     funcs: &Recovery,
     function: &Function,
     tracker: &mut T,
-    shared: &mut Shared,
+    shared: &mut impl Walked,
 ) {
     let joins = joins(memory, targets, funcs, function);
     let Some(&start) = joins.first() else {

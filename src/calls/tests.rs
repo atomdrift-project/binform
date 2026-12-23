@@ -9,7 +9,7 @@
     clippy::expect_used
 )]
 
-use super::{Call, Target, Value, calls};
+use super::{Call, Target, Value, calls, calls_in_pieces};
 use crate::{
     Arch, Binary, Dest, Function, Import, Origin, Recovery, Ref, RefKind, Seed, Segment, Slot,
 };
@@ -1040,4 +1040,129 @@ fn repeated_arguments_are_bounded() {
     assert!(calls[SYSCALLS - 1].args.is_empty());
     let memory: usize = calls.iter().map(super::footprint).sum();
     assert!(memory <= super::LEAST_ARGS, "{memory} bytes");
+}
+
+/// What [`calls_in_pieces`] gives however a caller runs the pieces: all of
+/// them forward, backward or on threads of its own, every other one, none.
+fn in_pieces(bin: &Binary<'_>, funcs: &Recovery) -> [Vec<Call>; 5] {
+    [
+        calls_in_pieces(bin, funcs, |pieces, walk| (0..pieces).for_each(walk)),
+        calls_in_pieces(bin, funcs, |pieces, walk| (0..pieces).rev().for_each(walk)),
+        calls_in_pieces(bin, funcs, |pieces, walk| {
+            std::thread::scope(|scope| {
+                for thread in 0..4 {
+                    scope.spawn(move || (thread..pieces).step_by(4).for_each(walk));
+                }
+            });
+        }),
+        calls_in_pieces(bin, funcs, |pieces, walk| {
+            (1..pieces).step_by(2).for_each(walk);
+        }),
+        calls_in_pieces(bin, funcs, |_, _| {}),
+    ]
+}
+
+/// More functions than a piece holds, a syscall in each: every piece's
+/// calls come back, whichever pieces the caller ran.
+#[test]
+fn pieces_give_every_functions_calls() {
+    const FUNCTIONS: u32 = 1000;
+    let bytes = (0..FUNCTIONS)
+        .flat_map(|number| {
+            let mut function = vec![0xb8]; // mov  eax, number
+            function.extend(number.to_le_bytes());
+            function.extend([0x0f, 0x05, 0xc3]); // syscall; ret
+            function
+        })
+        .collect();
+    let bin = image(Arch::X86_64, 0x1000, bytes);
+    let funcs = Recovery {
+        functions: (0..u64::from(FUNCTIONS))
+            .map(|i| Function {
+                entry: 0x1000 + 8 * i,
+                size: 8,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let whole = calls(&bin, &funcs);
+    assert_eq!(whole.len(), 1000);
+    assert_eq!(whole[999].target, Target::Syscall(Some(999)));
+    for found in in_pieces(&bin, &funcs) {
+        assert_eq!(found, whole);
+    }
+}
+
+/// Two functions run on into the same code no function decoded. The one
+/// walked first takes it, with what its own code left in the registers,
+/// though the other's walk would resolve more: so too when each was first
+/// walked without the other.
+#[test]
+fn pieces_leave_undecoded_code_to_the_first_function() {
+    #[rustfmt::skip]
+    let bin = image(Arch::X86_64, 0x1000, vec![
+        0xbf, 0x07, 0x00, 0x00, 0x00,       // mov  edi, 7                  ; the outer function's
+        0xbe, 0x01, 0x00, 0x00, 0x00,       // mov  esi, 1                  ; both functions'
+        0xe8, 0xf1, 0x1f, 0x00, 0x00,       // call 0x3000                  ; not decoded
+        0xc3,                               // ret
+    ]);
+    let outer = Function {
+        entry: 0x1000,
+        size: 0x10,
+        ..Default::default()
+    };
+    let inner = Function {
+        entry: 0x1005,
+        size: 0xb,
+        ..Default::default()
+    };
+    let recovery = |functions: Vec<Function>| {
+        let mut funcs = Recovery {
+            functions,
+            ..Default::default()
+        };
+        funcs.runs.insert(0x1000, vec![(0x1000, 0x100a)]);
+        funcs.runs.insert(0x1005, vec![(0x1005, 0x100a)]);
+        funcs
+    };
+    let unknown_first = [Value::Unknown, Value::Int(1)];
+    for (functions, args) in [
+        (
+            vec![outer.clone(), inner.clone()],
+            &[Value::Int(7), Value::Int(1)],
+        ),
+        (vec![inner, outer], &unknown_first),
+    ] {
+        let funcs = recovery(functions);
+        let whole = calls(&bin, &funcs);
+        assert_eq!(whole.len(), 1, "{whole:#?}");
+        assert_eq!(whole[0].addr, 0x100a);
+        assert_eq!(whole[0].args, args);
+        for found in in_pieces(&bin, &funcs) {
+            assert_eq!(found, whole);
+        }
+    }
+}
+
+/// Pieces hold no more arguments between them than the calls may keep: past
+/// that the functions are walked in turn, to the same calls.
+#[test]
+fn pieces_are_bounded_as_the_calls_are() {
+    const SYSCALLS: usize = 200_000;
+    let mut bytes = Vec::new();
+    for lea in [[0x48, 0x8d, 0x3d], [0x48, 0x8d, 0x35], [0x48, 0x8d, 0x15]] {
+        bytes.extend(lea); // lea rdi / rsi / rdx, [rip + 0x100]
+        bytes.extend(0x100_u32.to_le_bytes());
+    }
+    bytes.extend([0x0f, 0x05].repeat(SYSCALLS));
+    bytes.push(0xc3);
+    let size = bytes.len() as u64;
+    let bin = image(Arch::X86_64, 0x40_0000, bytes);
+    let funcs = one(0x40_0000, size, Vec::new());
+    let whole = calls(&bin, &funcs);
+    assert!(whole[SYSCALLS - 1].args.is_empty());
+    for found in in_pieces(&bin, &funcs) {
+        assert_eq!(found, whole);
+    }
 }

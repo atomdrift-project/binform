@@ -328,6 +328,10 @@ impl<'a> crate::isa::Decode<'a> for Decoder<'a> {
 
     fn reset(&mut self) {}
 
+    fn clean(&self) -> bool {
+        true
+    }
+
     fn call(&mut self) {}
 
     fn starts_frame(&self, bytes: &[u8]) -> bool {
