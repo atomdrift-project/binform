@@ -318,7 +318,7 @@ impl<'a> Presweep<'a> {
             ahead: self,
             offer: &mut offer,
         };
-        super::recover(self.image, &self.limits, Some(lead)).0
+        super::recover(self.image, &self.limits, Some(lead), &[]).0
     }
 }
 

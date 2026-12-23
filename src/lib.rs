@@ -731,8 +731,10 @@ impl Found {
     pub(crate) const MAIN: Self = Self(1 << 10);
     /// A code address held in a table of addresses (a MIPS GOT entry).
     pub(crate) const POINTER: Self = Self(1 << 11);
+    /// A function the caller states.
+    pub(crate) const STATED: Self = Self(1 << 12);
 
-    const NAMES: [(Self, &'static str); 12] = [
+    const NAMES: [(Self, &'static str); 13] = [
         (Self::ENTRY, "ENTRY"),
         (Self::LOADER, "LOADER"),
         (Self::SYMBOL, "SYMBOL"),
@@ -745,6 +747,7 @@ impl Found {
         (Self::STUB, "STUB"),
         (Self::MAIN, "MAIN"),
         (Self::POINTER, "POINTER"),
+        (Self::STATED, "STATED"),
     ];
 
     /// Whether every way in `other` is in `self`.
@@ -888,6 +891,9 @@ pub struct Recovery {
     /// Each function's entry, and the address ranges of the instructions
     /// recovery decoded in it, in order: what [`calls`] walks.
     pub(crate) runs: HashMap<u64, Vec<(u64, u64)>>,
+    /// The entries of the stated functions [`recover_stated`] read in a
+    /// line, in address order: [`calls`] reads each the same way.
+    pub(crate) linear: Vec<u64>,
 }
 
 impl Recovery {
@@ -914,5 +920,28 @@ impl Recovery {
 /// Recover the functions of `bin`, doing no more work than `limits` allow.
 #[must_use]
 pub fn recover(bin: &Binary<'_>, limits: &Limits) -> Recovery {
-    functions::recover(bin, limits, None).0
+    functions::recover(bin, limits, None, &[]).0
+}
+
+/// [`recover`], for a binary with a table of its own functions (Go's
+/// pclntab): each range of `stated` is a function from its start to its
+/// end, taken as given instead of explored.
+///
+/// A stated function is read in a line, every instruction once: nothing in
+/// it is missed for want of a path there, and no address inside it starts
+/// another function. Its [`Function::refs`] hold its calls, jumps and
+/// branches, with no [`RefKind::Case`], as no jump table is followed.
+/// [`calls`] walks it the same way. One that does not read as a line (it
+/// runs into bytes that do not decode, or branches into the middle of an
+/// instruction) is explored instead, as is the rest of the code.
+///
+/// A range that is not code from end to end, or that starts inside the one
+/// before it, is not taken.
+#[must_use]
+pub fn recover_stated(
+    bin: &Binary<'_>,
+    limits: &Limits,
+    stated: &[std::ops::Range<u64>],
+) -> Recovery {
+    functions::recover(bin, limits, None, stated).0
 }

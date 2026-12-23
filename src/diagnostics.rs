@@ -25,7 +25,7 @@ pub struct Diagnostic {
 /// [`crate::recover`], with each function's diagnostics.
 #[must_use]
 pub fn recover(bin: &Binary<'_>, limits: &Limits) -> (Recovery, Vec<Diagnostic>) {
-    let (functions, details) = crate::functions::recover(bin, limits, None);
+    let (functions, details) = crate::functions::recover(bin, limits, None, &[]);
     let padded: std::collections::HashSet<u64> = bin
         .handlers
         .iter()

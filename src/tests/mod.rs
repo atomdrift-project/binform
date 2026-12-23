@@ -47,7 +47,7 @@ impl Recovery {
 }
 
 pub(crate) fn recover(bin: &Binary<'_>) -> Recovery {
-    let (all, details) = crate::functions::recover(bin, &Limits::DEFAULT, None);
+    let (all, details) = crate::functions::recover(bin, &Limits::DEFAULT, None, &[]);
     let functions = all
         .functions
         .into_iter()

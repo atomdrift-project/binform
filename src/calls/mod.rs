@@ -499,6 +499,7 @@ fn walk<'a, T: Tracker<'a>>(
         .get(&function.entry)
         .map_or(span.as_slice(), Vec::as_slice);
     let mut runs = runs.iter().copied().peekable();
+    let linear = funcs.linear.binary_search(&function.entry).is_ok();
     tracker.begin(code, start);
     let mut state = State::new(memory, tracker.sp(), tracker.pointer());
     let mut addr = start;
@@ -538,6 +539,13 @@ fn walk<'a, T: Tracker<'a>>(
             Then::Next => next,
             Then::Site(site) => {
                 shared.record(targets.resolve(addr, site));
+                next
+            }
+            // A stated function is read in a line: what follows a jump or a
+            // return is code control arrives at from elsewhere.
+            Then::Barrier if linear => {
+                state.reset();
+                tracker.reset();
                 next
             }
             Then::Barrier => {

@@ -669,7 +669,7 @@ fn jump_table_cases_spend_the_budget() {
         vec![entry(0x1000)],
     );
     let cases = |limits: &crate::Limits| {
-        let (recovery, _) = crate::functions::recover(&image, limits, None);
+        let (recovery, _) = crate::functions::recover(&image, limits, None, &[]);
         let jumper = recovery.function(0x1000).map_or(0, |f| {
             f.refs.iter().filter(|r| r.kind == RefKind::Case).count()
         });
@@ -780,4 +780,118 @@ fn thunk_names_are_bounded() {
         .map(String::len)
         .sum();
     assert!(copied > 0 && copied <= 32 << 20, "{copied} bytes of names");
+}
+
+/// Two x86-64 functions: the first jumps over code no path of its own
+/// reaches, which the second calls into.
+fn stated_image(code: &mut Vec<u8>) -> Binary<'_> {
+    let mut at = |addr, bytes: &[u8]| place(code, 0x1000, addr, bytes, 0xcc);
+    at(0x1000, &[0xb8, 0x01, 0, 0, 0]); // mov eax, 1
+    at(0x1005, &[0xeb, 0x09]); // jmp 0x1010
+    at(0x1007, &[0xb8, 0x3c, 0, 0, 0]); // mov eax, 60
+    at(0x100c, &[0x0f, 0x05]); // syscall
+    at(0x100e, &[0xc3]); // ret
+    at(0x1010, &[0x0f, 0x05]); // syscall
+    at(0x1012, &[0xc3]); // ret
+    at(0x1020, &[0xe8, 0xe2, 0xff, 0xff, 0xff]); // call 0x1007
+    at(0x1025, &[0xc3]); // ret
+    image(
+        Arch::X86_64,
+        vec![segment(0x1000, code, true)],
+        vec![entry(0x1000), entry(0x1020)],
+    )
+}
+
+/// A stated function is the code from its start to its end: what follows
+/// its jump is read with it, and a call into it starts no function there.
+#[test]
+fn a_stated_function_is_read_from_start_to_end() {
+    let mut code = Vec::new();
+    let image = stated_image(&mut code);
+    let limits = crate::Limits::DEFAULT;
+    let explored = crate::recover(&image, &limits);
+    let entries = |recovery: &crate::Recovery| -> Vec<u64> {
+        recovery.functions.iter().map(|f| f.entry).collect()
+    };
+    assert_eq!(entries(&explored), [0x1000, 0x1007, 0x1020]);
+
+    let first = std::slice::from_ref(&(0x1000..0x1020));
+    let stated = crate::recover_stated(&image, &limits, first);
+    assert_eq!(entries(&stated), [0x1000, 0x1020]);
+    let first = stated
+        .function(0x1000)
+        .unwrap_or_else(|| panic!("no function"));
+    assert_eq!((first.size, first.blocks, first.complexity), (0x13, 3, 2));
+    assert_eq!(
+        first.refs,
+        [Ref::new(0x1005, crate::Dest::Code(0x1010), RefKind::Jump)]
+    );
+    // The function beside it is explored, as it is with nothing stated.
+    assert_eq!(stated.function(0x1020), explored.function(0x1020));
+
+    // The syscall behind the jump is found, with the number set before it;
+    // the one the jump reaches is reached from elsewhere too.
+    let syscalls: Vec<(u64, crate::Target)> = crate::calls(&image, &stated)
+        .into_iter()
+        .map(|call| (call.addr, call.target))
+        .collect();
+    assert_eq!(
+        syscalls,
+        [
+            (0x100c, crate::Target::Syscall(Some(60))),
+            (0x1010, crate::Target::Syscall(None)),
+            (0x1020, crate::Target::Addr(0x1007)),
+        ]
+    );
+}
+
+/// A range that is not code, or that starts inside the one before it, is
+/// not taken as a function.
+#[test]
+fn a_stated_range_that_cannot_be_a_function_is_not_taken() {
+    let mut code = Vec::new();
+    let image = stated_image(&mut code);
+    let limits = crate::Limits::DEFAULT;
+    let first = std::slice::from_ref(&(0x1000..0x1020));
+    let taken = crate::recover_stated(&image, &limits, first);
+    let offered = [
+        0x1010..0x1018,
+        0x5000..0x6000,
+        0x1000..0x1020,
+        0x1024..0x9000,
+    ];
+    assert_eq!(crate::recover_stated(&image, &limits, &offered), taken);
+    assert_eq!(
+        crate::recover_stated(&image, &limits, &[]),
+        crate::recover(&image, &limits)
+    );
+}
+
+/// A stated function that branches into the middle of an instruction, as
+/// read in a line, is explored: the bytes behind its jump hide what
+/// follows from such a reading.
+#[test]
+fn a_stated_function_that_is_no_line_of_code_is_explored() {
+    let mut code = Vec::new();
+    let mut at = |addr, bytes: &[u8]| place(&mut code, 0x1000, addr, bytes, 0xcc);
+    at(0x1000, &[0xeb, 0x01]); // jmp 0x1003
+    at(0x1002, &[0xe8]); // the first byte of a call, never run
+    at(0x1003, &[0xb8, 0x3c, 0, 0, 0]); // mov eax, 60
+    at(0x1008, &[0x0f, 0x05]); // syscall
+    at(0x100a, &[0xc3]); // ret
+    at(0x100f, &[0xcc]);
+    let image = image(
+        Arch::X86_64,
+        vec![segment(0x1000, &code, true)],
+        vec![entry(0x1000)],
+    );
+    let limits = crate::Limits::DEFAULT;
+    let whole = std::slice::from_ref(&(0x1000..0x1010));
+    let stated = crate::recover_stated(&image, &limits, whole);
+    assert_eq!(stated, crate::recover(&image, &limits));
+    let found: Vec<(u64, crate::Target)> = crate::calls(&image, &stated)
+        .into_iter()
+        .map(|call| (call.addr, call.target))
+        .collect();
+    assert_eq!(found, [(0x1008, crate::Target::Syscall(Some(60)))]);
 }

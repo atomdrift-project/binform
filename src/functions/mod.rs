@@ -157,6 +157,7 @@ pub(crate) fn recover<'a>(
     image: &'a Binary<'_>,
     limits: &Limits,
     ahead: Option<Lead<'_, 'a>>,
+    stated: &[std::ops::Range<u64>],
 ) -> (Recovery, Vec<Detail>) {
     let Some(arch) = image.arch else {
         return (Recovery::default(), Vec::new());
@@ -184,7 +185,23 @@ pub(crate) fn recover<'a>(
         starts: HashMap::new(),
         explored: HashSet::new(),
         extents: HashMap::new(),
+        stated: BTreeMap::new(),
     };
+    // A stated function is kept when it is code from end to end and starts
+    // at or past the end of the one before it.
+    let mut ranges: Vec<(u64, u64)> = stated.iter().map(|r| (r.start, r.end)).collect();
+    ranges.sort_unstable();
+    let mut past = 0;
+    for (start, end) in ranges {
+        let within = work
+            .memory
+            .code(start)
+            .is_some_and(|code| code.len() as u64 >= end.saturating_sub(start));
+        if start >= past && start < end && within && work.stated.len() < limits.functions {
+            work.stated.insert(start, end);
+            past = end;
+        }
+    }
     // Each byte once, however many segments claim it.
     work.refs = work
         .memory
@@ -229,10 +246,16 @@ pub(crate) fn recover<'a>(
     for seed in &image.seeds {
         work.add_entry(seed.addr, Found::from(&seed.origin), limits.functions);
     }
+    let starts: Vec<u64> = work.stated.keys().copied().collect();
+    for start in starts {
+        work.entries.entry(start).or_insert(Found::STATED);
+    }
     // The sweep keeps `ahead`, and drops it when it is over.
     work.sweep(limits.functions, ahead);
 
     let mut functions = Vec::new();
+    // The stated functions read in a line.
+    let mut linear = Vec::new();
     let mut runs = Runs::default();
     // Each function's own runs.
     let mut decoded = HashMap::new();
@@ -278,7 +301,14 @@ pub(crate) fn recover<'a>(
         if work.truncated {
             break;
         }
-        let explored = work.explore(entry);
+        let stated = work.stated.get(&entry).copied();
+        let explored = match stated.and_then(|end| work.read(entry, end)) {
+            Some(read) => {
+                linear.push(entry);
+                read
+            }
+            None => work.explore(entry),
+        };
         for target in explored.calls {
             queue.extend(work.add_entry(target, Found::CALL, limits.functions));
         }
@@ -352,6 +382,7 @@ pub(crate) fn recover<'a>(
         .filter_map(|(function, detail)| Some((function.entry, detail.thunk?)))
         .collect();
     let (functions, details) = functions.into_iter().unzip();
+    linear.sort_unstable();
     let recovered = Recovery {
         functions,
         code: image
@@ -366,6 +397,7 @@ pub(crate) fn recover<'a>(
         truncated: work.truncated,
         stubs,
         runs: decoded,
+        linear,
     };
     (recovered, details)
 }
@@ -504,6 +536,8 @@ struct Work<'a> {
     explored: HashSet<u64>,
     /// Function start -> the end of the code unwind tables say it spans.
     extents: HashMap<u64, u64>,
+    /// Function start -> its end, for the functions the caller states.
+    stated: BTreeMap<u64, u64>,
 }
 
 /// One function's walk under way.
@@ -767,13 +801,193 @@ impl<'a> Work<'a> {
     /// Record a function start inside code, found `how`: the function's
     /// own entry, when `addr` is one past the start (64-bit ELFv2's local
     /// entry). The entry, when it is new.
+    /// The stated function `addr` lies in: its start and its end.
+    fn stated_at(&self, addr: u64) -> Option<(u64, u64)> {
+        let (&start, &end) = self.stated.range(..=addr).next_back()?;
+        (addr < end).then_some((start, end))
+    }
+
+    /// The stated function from `entry` to `end`, read in a line: each of
+    /// its instructions once, in address order, whatever path reaches it.
+    /// Nothing is followed, so a jump table's cases are read as the code
+    /// after the jump, and no register is tracked: an indirect jump is one
+    /// whose targets are not known.
+    ///
+    /// `None` when the code is not one line of instructions: it runs into
+    /// bytes that do not decode, or branches into the middle of an
+    /// instruction read (bytes put behind a jump to mislead such a
+    /// reading). Only following its paths reads that.
+    fn read(&mut self, entry: u64, end: u64) -> Option<Explored> {
+        self.decoder.reset();
+        // Every instruction's address, and the ones the function branches
+        // to.
+        let (mut starts, mut targets) = (Vec::new(), Vec::new());
+        let mut refs = Vec::new();
+        let (mut calls, mut tails, mut pointers) = (Vec::new(), Vec::new(), Vec::new());
+        let mut unresolved = 0_u64;
+        // Block starts, and the address after each instruction that ends a
+        // block, with the edges it leaves by and whether it leaves the
+        // function.
+        let mut leaders = vec![entry];
+        let mut ends: Vec<(u64, u32, bool)> = Vec::new();
+        // Whether the instruction before runs into this one.
+        let mut open = true;
+        let mut addr = entry;
+        let mut high = entry;
+        while addr < end {
+            let Some(bytes) = self.memory.code(addr) else {
+                break;
+            };
+            let Some(insn) = self.decode(bytes, addr) else {
+                break;
+            };
+            let next = addr.wrapping_add(u64::from(insn.len));
+            starts.push(addr);
+            // A trap nothing runs into is padding.
+            if !open && matches!(insn.flow, Flow::Stop | Flow::Invalid) {
+                addr = next;
+                continue;
+            }
+            // Code after a jump or a return: a table's case, or what another
+            // function jumps to.
+            if !open {
+                leaders.push(addr);
+            }
+            high = next;
+            if let Note::Address { addr: to, .. } = insn.note
+                && self.decoder.notes_pointers()
+                && to.is_multiple_of(self.decoder.alignment())
+                && !(entry..end).contains(&to)
+                && self.memory.is_code(to)
+            {
+                pointers.push(to);
+            }
+            let falls = u32::from(insn.falls);
+            let jump = |to: u64, targets: &mut Vec<u64>, tails: &mut Vec<u64>| {
+                if (entry..end).contains(&to) {
+                    targets.push(to);
+                } else {
+                    tails.push(to);
+                }
+            };
+            open = insn.falls;
+            match insn.flow {
+                Flow::Next | Flow::CallIndirect | Flow::CallRegister(_) => open = true,
+                Flow::Call(to) => {
+                    refs.push(Ref::new(addr, Dest::Code(to), RefKind::Call));
+                    calls.push(to);
+                    open = true;
+                }
+                Flow::CallSlot(slot) => {
+                    if let Some(to) = self.rebased_code(slot) {
+                        refs.push(Ref::new(addr, Dest::Code(to), RefKind::Call));
+                        calls.push(to);
+                    } else {
+                        refs.push(Ref::new(addr, self.slot(slot), RefKind::Call));
+                    }
+                    open = true;
+                }
+                Flow::Branch(to) => {
+                    refs.push(Ref::new(addr, Dest::Code(to), RefKind::Branch));
+                    jump(to, &mut targets, &mut tails);
+                    leaders.push(next);
+                    ends.push((next, 2, false));
+                    open = true;
+                }
+                Flow::Jump(to) => {
+                    refs.push(Ref::new(addr, Dest::Code(to), RefKind::Jump));
+                    jump(to, &mut targets, &mut tails);
+                    ends.push((next, falls.saturating_add(1), false));
+                }
+                Flow::JumpSlot(slot) => {
+                    if let Some(to) = self.rebased_code(slot) {
+                        refs.push(Ref::new(addr, Dest::Code(to), RefKind::Jump));
+                        tails.push(to);
+                    } else {
+                        refs.push(Ref::new(addr, self.slot(slot), RefKind::Jump));
+                    }
+                    ends.push((next, falls, true));
+                }
+                Flow::JumpMemory(_)
+                | Flow::JumpRegister(_)
+                | Flow::JumpAdd { .. }
+                | Flow::JumpTable { .. }
+                | Flow::JumpIndirect => {
+                    unresolved = unresolved.saturating_add(1);
+                    ends.push((next, falls, true));
+                }
+                Flow::Invalid => return None,
+                Flow::Return | Flow::Stop => ends.push((next, falls, true)),
+            }
+            if insn.falls {
+                leaders.push(next);
+            }
+            addr = next;
+        }
+        if !targets.iter().all(|to| starts.binary_search(to).is_ok()) {
+            return None;
+        }
+        self.explored.insert(entry);
+        leaders.append(&mut targets);
+        leaders.sort_unstable();
+        leaders.dedup();
+        leaders.retain(|&leader| leader < high);
+        // A block runs to the instruction that ends it, or into the next.
+        let (mut edges, mut exits) = (0_u32, 0_u32);
+        let mut ending = ends.iter().copied().peekable();
+        let mut starts = leaders.iter().copied().peekable();
+        while let Some(leader) = starts.next() {
+            while ending.next_if(|&(next, ..)| next <= leader).is_some() {}
+            let following = starts.peek().copied();
+            match ending.peek() {
+                Some(&(next, out, exit)) if following.is_none_or(|start| next <= start) => {
+                    edges = edges.saturating_add(out);
+                    exits = exits.saturating_add(u32::from(exit));
+                }
+                _ if following.is_some() => edges = edges.saturating_add(1),
+                _ => {}
+            }
+        }
+        let blocks = u32::try_from(leaders.len()).unwrap_or(u32::MAX);
+        let complexity = u64::from(edges)
+            .saturating_add(2 * u64::from(exits))
+            .saturating_sub(u64::from(blocks));
+        self.truncated |= refs.len() > self.refs;
+        self.refs = self.refs.saturating_sub(refs.len());
+        refs.shrink_to_fit();
+        Some(Explored {
+            function: Function {
+                entry,
+                name: None,
+                size: high.saturating_sub(entry),
+                blocks,
+                complexity: u32::try_from(complexity).unwrap_or(u32::MAX),
+                refs,
+            },
+            detail: Detail {
+                edges,
+                thunk: None,
+                found: Found::default(),
+            },
+            calls,
+            mains: Vec::new(),
+            pointers,
+            tails,
+            runs: vec![(entry, high)],
+            invalid: 0,
+            unresolved,
+        })
+    }
+
     fn add_entry(&mut self, addr: u64, how: Found, most: usize) -> Option<u64> {
         let addr = self.decoder.global_entry(addr, &self.memory);
         if let Some(found) = self.entries.get_mut(&addr) {
             *found |= how;
             return None;
         }
-        if !self.memory.is_code(addr) {
+        // No function starts inside one that is stated.
+        let inside = self.stated_at(addr).is_some_and(|(start, _)| start != addr);
+        if inside || !self.memory.is_code(addr) {
             return None;
         }
         let inferred = Found::CALL | Found::SWEEP | Found::TAIL_CALL | Found::POINTER;
@@ -895,6 +1109,12 @@ impl<'a> Work<'a> {
             }
             if let Some(end) = past_random(bytes, offset, &mut window) {
                 offset = end;
+                self.decoder.reset();
+                continue;
+            }
+            // A stated function is read in its turn, calls and all.
+            if let Some((_, end)) = self.stated_at(base.wrapping_add(offset as u64)) {
+                offset = usize::try_from(end.wrapping_sub(base)).unwrap_or(usize::MAX);
                 self.decoder.reset();
                 continue;
             }
