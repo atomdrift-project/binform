@@ -317,6 +317,14 @@ pub(crate) trait Decode<'a> {
         false
     }
 
+    /// Whether the decoder keeps nothing between instructions at all: what
+    /// it makes of an instruction depends on its bytes and address alone,
+    /// so an instruction decoded once, in any order, need not be decoded
+    /// again.
+    fn stateless(&self) -> bool {
+        false
+    }
+
     /// Forget what a call may change: the registers a callee need not
     /// preserve.
     fn call(&mut self);
@@ -635,6 +643,13 @@ impl<'a> Decoder<'a> {
         each!(&self.isa, d => d.clean())
     }
 
+    /// Whether the decoder keeps nothing between instructions: it decodes
+    /// an instruction the same whatever it decoded before, as a copy of it
+    /// does.
+    pub(crate) fn stateless(&self) -> bool {
+        each!(&self.isa, d => d.stateless())
+    }
+
     /// Whether a linear sweep of `arch`'s code may be taken in pieces: the
     /// set keeps no literal pools in its code, reads no targets out of
     /// slots, and its decoder can say when it is [`clean`](Self::clean).
@@ -948,6 +963,32 @@ pub(crate) struct Span<'a> {
     pub(crate) executable: bool,
 }
 
+/// Where a lookup landed, kept for the next: the addresses one segment
+/// holds, without a break, as [`Memory::views`] records them.
+///
+/// A walk asks for the code at every instruction it decodes, each a few
+/// bytes past the last. Searching the views each time was a twelfth of a
+/// large binary's recovery; nearly every answer is in the view of the
+/// answer before.
+#[derive(Clone, Copy)]
+pub(crate) struct Near<'a> {
+    /// The first and last address of the view; before any lookup, none.
+    first: u64,
+    last: u64,
+    /// The segment that holds them, when one does.
+    segment: Option<Span<'a>>,
+}
+
+impl Default for Near<'_> {
+    fn default() -> Self {
+        Self {
+            first: 1,
+            last: 0,
+            segment: None,
+        }
+    }
+}
+
 impl<'a> Memory<'a> {
     pub(crate) fn new(segments: &'a [Segment<'_>]) -> Self {
         let mut segments: Vec<Span<'a>> = segments
@@ -1057,6 +1098,36 @@ impl<'a> Memory<'a> {
         self.code(addr).is_some()
     }
 
+    /// [`code`](Self::code), searching the views only when `addr` is
+    /// outside the one `near` remembers from the lookup before.
+    pub(crate) fn code_near(&self, near: &mut Near<'a>, addr: u64) -> Option<&'a [u8]> {
+        let addr = addr & self.code_mask;
+        if addr < near.first || near.last < addr {
+            let view = self
+                .views
+                .partition_point(|&(start, _)| start <= addr)
+                .checked_sub(1)?;
+            let &(first, index) = self.views.get(view)?;
+            // A view runs to the next one's start; the last, to the top of
+            // the address space.
+            let last = self
+                .views
+                .get(view.saturating_add(1))
+                .map_or(u64::MAX, |&(next, _)| next.saturating_sub(1));
+            *near = Near {
+                first,
+                last,
+                segment: index.and_then(|index| self.segments.get(index).copied()),
+            };
+        }
+        let segment = near.segment.as_ref().filter(|segment| segment.executable)?;
+        let offset = usize::try_from(addr.checked_sub(segment.addr)?).ok()?;
+        segment
+            .bytes
+            .get(offset..)
+            .filter(|bytes| !bytes.is_empty())
+    }
+
     /// The unsigned integer of `size` bytes, at most eight, stored at
     /// `addr` in the image's byte order.
     pub(crate) fn read(&self, addr: u64, size: u8) -> Option<u64> {
@@ -1121,6 +1192,38 @@ mod tests {
     use super::*;
     use crate::{Format, Seed};
     use std::borrow::Cow;
+
+    /// A lookup that starts from where the last one landed finds what a
+    /// search of all the segments does: within a segment, across the gap
+    /// to the next, in data, and on going back.
+    #[test]
+    fn a_lookup_from_the_last_finds_the_same_code() {
+        let segment = |addr: u64, len: usize, executable: bool| Segment {
+            addr,
+            bytes: Cow::Owned(vec![0x90; len]),
+            executable,
+        };
+        let segments = [
+            segment(0x1000, 0x20, true),
+            segment(0x1020, 0x10, false),
+            segment(0x1030, 0x08, true),
+            segment(0x4000, 0x10, true),
+            // Overlaps the one before it.
+            segment(0x4008, 0x10, false),
+        ];
+        let memory = Memory::new(&segments);
+        let mut near = Near::default();
+        let addrs = (0x0ff0..0x1050).chain(0x3ff0..0x4030);
+        let back = (0x0ff0..0x4030_u64).rev().step_by(7);
+        let far = [0, u64::MAX, 0x4000, 0x1000, 0x4017, 0x1037, 0x1038];
+        for addr in addrs.chain(back).chain(far) {
+            assert_eq!(
+                memory.code_near(&mut near, addr),
+                memory.code(addr),
+                "{addr:#x}"
+            );
+        }
+    }
 
     /// A fact lasts until an instruction overwrites a register it names or
     /// makes a new one of its kind; a compare overwrites nothing.

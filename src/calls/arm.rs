@@ -95,14 +95,18 @@ impl<'a> Tracker<'a> for Arm<'a> {
             Some(0) => Some(Step::syscall(
                 insn.len,
                 state.get(7),
-                (0..=6).map(|r| state.value(r)),
+                (0..=6).map(|r| state.value(r)).collect(),
             )),
             Some(value) if self.elf && value & 0xff_0000 == OABI_BASE => {
                 let number = u64::from(value ^ OABI_BASE);
                 Some(if number == SOCKETCALL {
                     socketcall(state, insn.len)
                 } else {
-                    Step::syscall(insn.len, Val::Int(number), (0..=6).map(|r| state.value(r)))
+                    Step::syscall(
+                        insn.len,
+                        Val::Int(number),
+                        (0..=6).map(|r| state.value(r)).collect(),
+                    )
                 })
             }
             _ => None,

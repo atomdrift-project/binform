@@ -11,7 +11,7 @@
 //! Registers are numbered as iced orders the 64-bit ones, `rax` to `r15`.
 
 use super::state::{State, Val};
-use super::{RawTarget, Site, Step, Tracker, Value};
+use super::{RawTarget, Site, Step, Tracker, Value, known};
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
     OpAccess, OpKind, Register,
@@ -92,11 +92,8 @@ impl<'a> Tracker<'a> for X86<'a> {
             _ => None,
         };
         if let Some((nr, args)) = syscall {
-            let step = Step::syscall(
-                len,
-                mode.reg(state, nr),
-                args.iter().map(|&r| argument(state, r)),
-            );
+            let args = known(args.map(|r| argument(state, r)));
+            let step = Step::syscall(len, mode.reg(state, nr), args);
             // The kernel returns in the number register; `syscall` itself
             // leaves the return address in rcx and the flags in r11.
             mode.set(state, nr, Val::Unknown);
@@ -122,10 +119,7 @@ impl<'a> Tracker<'a> for X86<'a> {
                     _ => RawTarget::Indirect,
                 };
                 let args = if self.bitness == 64 {
-                    [RDI, RSI, RDX, RCX, R8, R9]
-                        .iter()
-                        .map(|&r| argument(state, r))
-                        .collect()
+                    known([RDI, RSI, RDX, RCX, R8, R9].map(|r| argument(state, r)))
                 } else {
                     Vec::new()
                 };

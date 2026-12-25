@@ -39,6 +39,7 @@ mod calls;
 #[cfg(feature = "diagnostics")]
 pub mod diagnostics;
 mod functions;
+mod hash;
 mod isa;
 mod layout;
 mod syscalls;
@@ -890,7 +891,7 @@ pub struct Recovery {
     pub(crate) stubs: BTreeMap<u64, u64>,
     /// Each function's entry, and the address ranges of the instructions
     /// recovery decoded in it, in order: what [`calls`] walks.
-    pub(crate) runs: HashMap<u64, Vec<(u64, u64)>>,
+    pub(crate) runs: hash::Map<u64, Vec<(u64, u64)>>,
     /// The entries of the stated functions [`recover_stated`] read in a
     /// line, in address order: [`calls`] reads each the same way.
     pub(crate) linear: Vec<u64>,

@@ -63,7 +63,11 @@ impl<'a> Tracker<'a> for RiscV<'a> {
         // `ecall` (`0x0000_0073`), Linux RISC-V syscall: number in a7 (x17),
         // arguments in a0..a5 (x10..x15).
         if insn.len == 4 && u32_at(bytes, 0, false) == Some(0x0000_0073) {
-            let step = Step::syscall(4, zr(state, 17), (10..=15).map(|r| state.value(r)));
+            let step = Step::syscall(
+                4,
+                zr(state, 17),
+                (10..=15).map(|r| state.value(r)).collect(),
+            );
             state.clear(10); // kernel returns in a0.
             return step;
         }

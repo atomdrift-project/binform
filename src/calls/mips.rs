@@ -65,7 +65,11 @@ impl<'a> Tracker<'a> for Mips<'a> {
         // `syscall` (SPECIAL=0, funct=0x0c): number in $v0 (r2), args in $a0..$a3 (or $a0..$a5 on N64).
         if (w & 0xfc00_003f) == 0x0000_000c {
             let arg_end = if self.wide { 9 } else { 7 };
-            let step = Step::syscall(4, zr(state, 2), (4..=arg_end).map(|r| state.value(r)));
+            let step = Step::syscall(
+                4,
+                zr(state, 2),
+                (4..=arg_end).map(|r| state.value(r)).collect(),
+            );
             state.clear(2);
             state.clear(3);
             state.clear(7); // $a3 carries the syscall error flag on MIPS.

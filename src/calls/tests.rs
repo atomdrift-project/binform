@@ -9,7 +9,8 @@
     clippy::expect_used
 )]
 
-use super::{Call, Target, Value, calls, calls_in_pieces};
+use super::{Call, Shared, Target, Tight, Value, Walked, calls, calls_in_pieces, footprint};
+use crate::hash::{Map, Set};
 use crate::{
     Arch, Binary, Dest, Function, Import, Origin, Recovery, Ref, RefKind, Seed, Segment, Slot,
 };
@@ -1164,5 +1165,67 @@ fn pieces_are_bounded_as_the_calls_are() {
     assert!(whole[SYSCALLS - 1].args.is_empty());
     for found in in_pieces(&bin, &funcs) {
         assert_eq!(found, whole);
+    }
+}
+
+/// The calls kept of those listed as they came are the calls kept when each
+/// is decided on as it comes: with memory for all their arguments, for
+/// some, and for none, and when it runs out part of the way.
+#[test]
+fn calls_listed_are_kept_as_those_decided_one_by_one() {
+    let mut x = 0x1234_5678_u32;
+    let mut next = |most: u32| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x % most
+    };
+    let mut found = Vec::new();
+    for _ in 0..600 {
+        let mut args = Vec::new();
+        for _ in 0..next(4) {
+            args.push(match next(4) {
+                0 => Value::Unknown,
+                1 => Value::Int(u64::from(next(9))),
+                _ => Value::Mem {
+                    addr: None,
+                    bytes: (0..next(5)).map(|_| (next(3) != 0).then_some(7)).collect(),
+                },
+            });
+        }
+        // Room for no more than it holds, as a copy has: they take alike.
+        args.shrink_to_fit();
+        found.push(Call {
+            // Few addresses: most are found many times.
+            addr: 0x1000 + u64::from(next(150)),
+            target: Target::Addr(u64::from(next(1000))),
+            args,
+        });
+    }
+    let all: usize = found.iter().map(footprint).sum();
+    assert!(all > 0);
+    for args in [0, 1, all / 7, all / 2, all - 1, all, all + 1, usize::MAX] {
+        let mut one_by_one = Tight {
+            kept: Map::default(),
+            left: args,
+        };
+        found
+            .iter()
+            .cloned()
+            .for_each(|call| one_by_one.record(call));
+        let mut expected: Vec<Call> = one_by_one.kept.into_values().collect();
+        expected.sort_unstable_by_key(|call| call.addr);
+
+        let mut shared = Shared {
+            decoded: &[],
+            walked: Set::default(),
+            found: Vec::new(),
+            cost: 0,
+            args,
+            tight: None,
+        };
+        found.iter().cloned().for_each(|call| shared.record(call));
+        assert_eq!(shared.tight.is_some(), all > args, "{args}");
+        assert_eq!(shared.kept(), expected, "{args}");
     }
 }

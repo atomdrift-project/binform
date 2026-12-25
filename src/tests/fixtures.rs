@@ -1578,4 +1578,9 @@ fn a_sweep_in_pieces_recovers_the_same_functions() {
         }
     }
     assert!(in_pieces > 20, "{in_pieces} fixtures were swept in pieces");
+    // The functions were explored ahead of their turn too: nearly all of
+    // those walks were taken as they were, and a few were not, as a start
+    // found since had made them wrong.
+    let (taken, not) = crate::functions::TALLY.get();
+    assert!(taken > 10_000 && not > 0, "{taken} walks taken, {not} not");
 }

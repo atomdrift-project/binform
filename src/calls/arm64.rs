@@ -65,7 +65,11 @@ impl<'a> Tracker<'a> for Arm64<'a> {
         // `svc #0`, the Linux syscall: any other comment is no Linux
         // syscall. The number is in x8.
         if w == 0xd400_0001 {
-            let step = Step::syscall(insn.len, state.get(8), (0..=5).map(|r| state.value(r)));
+            let step = Step::syscall(
+                insn.len,
+                state.get(8),
+                (0..=5).map(|r| state.value(r)).collect(),
+            );
             state.clear(0); // the kernel returns in x0.
             return step;
         }

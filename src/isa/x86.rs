@@ -332,6 +332,10 @@ impl<'a> crate::isa::Decode<'a> for Decoder<'a> {
         true
     }
 
+    fn stateless(&self) -> bool {
+        true
+    }
+
     fn call(&mut self) {}
 
     fn starts_frame(&self, bytes: &[u8]) -> bool {

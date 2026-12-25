@@ -32,11 +32,11 @@ mod state;
 mod tests;
 mod x86;
 
+use crate::hash::{Map, Set};
 use crate::isa::{Flow, Insn, Memory};
 use crate::{Arch, Binary, Dest, Function, Recovery, RefKind};
 use state::{State, Val};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
@@ -63,6 +63,10 @@ const PIECE: usize = 256;
 /// by call, the count went from core to core at every call and the walks
 /// ran seven times slower on twelve threads than on one.
 const GRANT: usize = 64 << 10;
+
+/// The most calls a piece makes room for before it has found any: sixteen
+/// a function, three times what the functions of a large binary come to.
+const PIECE_CALLS: usize = 16 * PIECE;
 
 /// A call or syscall, and the values of its arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,11 +222,13 @@ fn run<'a, T: Tracker<'a>>(
     let decoded = decoded(funcs);
     let mut shared = Shared {
         decoded: &decoded,
-        walked: HashSet::new(),
-        found: HashMap::new(),
+        walked: Set::default(),
+        found: Vec::new(),
+        cost: 0,
         args: code.saturating_mul(ARGS_PER_CODE_BYTE).max(LEAST_ARGS),
+        tight: None,
     };
-    let pieces: Vec<OnceLock<Vec<Found>>> = funcs
+    let pieces: Vec<OnceLock<Found>> = funcs
         .functions
         .chunks(PIECE)
         .map(|_| OnceLock::new())
@@ -237,56 +243,83 @@ fn run<'a, T: Tracker<'a>>(
             };
             found.get_or_init(|| {
                 let mut tracker = tracker();
+                // Room for the direct calls recovery found, made once: the
+                // walk finds those and few more.
+                let direct = |function: &Function| {
+                    let calls = function.refs.iter().filter(|r| r.kind == RefKind::Call);
+                    calls.count()
+                };
+                let direct: usize = functions.iter().map(direct).sum();
                 let mut alone = Alone {
                     decoded: &decoded,
                     room: &room,
                     held: 0,
-                    found: Found::default(),
+                    found: Found {
+                        adopted: Vec::new(),
+                        calls: Vec::with_capacity(direct.min(PIECE_CALLS)),
+                        ends: Vec::with_capacity(functions.len()),
+                    },
                     spent: false,
                 };
-                let mut each = Vec::with_capacity(functions.len());
                 for function in functions {
                     walk(&memory, &targets, funcs, function, &mut tracker, &mut alone);
                     if alone.spent {
                         break;
                     }
-                    each.push(std::mem::take(&mut alone.found));
+                    let end = (alone.found.adopted.len(), alone.found.calls.len());
+                    alone.found.ends.push(end);
                 }
                 room.fetch_add(alone.held, Ordering::Relaxed);
-                each
+                alone.found
             });
         });
     }
-    // Room for the calls the pieces hold, made once: grown as they came, the
-    // table was copied over and over.
-    let held = pieces.iter().filter_map(OnceLock::get).flatten();
+    // Room for the calls the pieces hold, made once: grown as they came,
+    // they were copied over and over.
+    let held = pieces.iter().filter_map(OnceLock::get);
     let held = held.map(|found| found.calls.len()).sum();
     shared.found.reserve(held);
     let mut tracker = tracker();
     for (functions, piece) in funcs.functions.chunks(PIECE).zip(pieces) {
-        let mut each = piece.into_inner().unwrap_or_default().into_iter();
+        let found = piece.into_inner().unwrap_or_default();
+        let mut calls = found.calls.into_iter();
+        let mut ends = found.ends.iter();
+        let (mut adopted_from, mut calls_from) = (0_usize, 0_usize);
         for function in functions {
-            match each.next() {
-                // Its walk met nothing an earlier function's had: this is
-                // what it would have found in its turn.
-                Some(found) if !found.adopted.iter().any(|a| shared.walked.contains(a)) => {
-                    shared.walked.extend(found.adopted);
-                    found.calls.into_iter().for_each(|c| shared.record(c));
-                }
-                _ => walk(
+            let Some(&(adopted_end, calls_end)) = ends.next() else {
+                walk(
                     &memory,
                     &targets,
                     funcs,
                     function,
                     &mut tracker,
                     &mut shared,
-                ),
+                );
+                continue;
+            };
+            let adopted = found.adopted.get(adopted_from..adopted_end);
+            let adopted = adopted.unwrap_or_default();
+            let own = calls.by_ref().take(calls_end.saturating_sub(calls_from));
+            (adopted_from, calls_from) = (adopted_end, calls_end);
+            // Its walk met nothing an earlier function's had: this is what
+            // it would have found in its turn.
+            if adopted.iter().any(|a| shared.walked.contains(a)) {
+                own.for_each(drop);
+                walk(
+                    &memory,
+                    &targets,
+                    funcs,
+                    function,
+                    &mut tracker,
+                    &mut shared,
+                );
+            } else {
+                shared.walked.extend(adopted.iter().copied());
+                own.for_each(|call| shared.record(call));
             }
         }
     }
-    let mut found: Vec<Call> = shared.found.into_values().collect();
-    found.sort_unstable_by_key(|call| call.addr);
-    found
+    shared.kept()
 }
 
 /// The code some function decoded, as sorted, disjoint ranges.
@@ -325,20 +358,68 @@ struct Shared<'d> {
     /// The code some function decoded.
     decoded: &'d [(u64, u64)],
     /// The addresses of code no function decoded that a walk has stepped.
-    walked: HashSet<u64>,
-    /// The call sites found, by address.
-    found: HashMap<u64, Call>,
-    /// Bytes of memory left for the arguments of the calls found.
+    walked: Set<u64>,
+    /// The calls found, in the order the walks came to them, while the
+    /// arguments of all of them fit in memory: a site more than one
+    /// function walks is here once for each.
+    found: Vec<Call>,
+    /// The memory the arguments of those take.
+    cost: usize,
+    /// Bytes of memory the arguments of the calls kept may take.
     args: usize,
+    /// The calls kept once not all that were found fit.
+    tight: Option<Tight>,
 }
 
-/// What one function's walk found on its own.
+/// The call sites kept when memory for their arguments runs short, each
+/// decided on as the walks came to it.
+struct Tight {
+    /// The call sites, by address.
+    kept: Map<u64, Call>,
+    /// Bytes of memory left for their arguments.
+    left: usize,
+}
+
+impl Tight {
+    /// Keep `call` if its site has none, or one whose arguments resolved
+    /// less: without its arguments when a new site's do not fit in the
+    /// memory left, and not at all when a known site's do not.
+    fn record(&mut self, mut call: Call) {
+        let cost = footprint(&call);
+        match self.kept.entry(call.addr) {
+            Entry::Vacant(slot) => {
+                match self.left.checked_sub(cost) {
+                    Some(left) => self.left = left,
+                    None => call.args = Vec::new(),
+                }
+                slot.insert(call);
+            }
+            Entry::Occupied(mut slot) => {
+                let room = self.left.saturating_add(footprint(slot.get()));
+                if richness(&call) > richness(slot.get())
+                    && let Some(left) = room.checked_sub(cost)
+                {
+                    self.left = left;
+                    slot.insert(call);
+                }
+            }
+        }
+    }
+}
+
+/// What the walks of one piece's functions found, each on its own.
 #[derive(Default)]
 struct Found {
-    /// The addresses of code no function decoded that it stepped.
+    /// The addresses of code no function decoded that they stepped, one
+    /// function's after another's.
     adopted: Vec<u64>,
-    /// Its calls, in the order it came to them.
+    /// Their calls, in the order they came to them. One list for the piece:
+    /// a list for each function was grown from nothing a quarter of a
+    /// million times in a large binary, and the allocator's locks, more
+    /// than the walks, set how long its 128 threads took.
     calls: Vec<Call>,
+    /// For each function walked, where its part of each list ends.
+    ends: Vec<(usize, usize)>,
 }
 
 /// A function walked as if no other had been: right when its walk steps no
@@ -423,26 +504,57 @@ impl Walked for Shared<'_> {
     /// a single record is kept per address: the one whose arguments the
     /// richest walk resolved, the first of those equally rich. A call whose
     /// arguments do not fit in the memory left is recorded without them.
-    fn record(&mut self, mut call: Call) {
-        let cost = footprint(&call);
-        match self.found.entry(call.addr) {
-            Entry::Vacant(slot) => {
-                match self.args.checked_sub(cost) {
-                    Some(left) => self.args = left,
-                    None => call.args = Vec::new(),
-                }
-                slot.insert(call);
-            }
-            Entry::Occupied(mut slot) => {
-                let room = self.args.saturating_add(footprint(slot.get()));
-                if richness(&call) > richness(slot.get())
-                    && let Some(left) = room.checked_sub(cost)
-                {
-                    self.args = left;
-                    slot.insert(call);
-                }
-            }
+    ///
+    /// While the arguments of every call found fit, memory chooses
+    /// nothing: the calls are only listed, and [`Self::kept`] picks one
+    /// for each address when all are in. A table by address filled as a
+    /// million calls came, each a miss of the cache, and sorted at the
+    /// end, took three times as long (0.33 s of a Frida binding's 0.45 s
+    /// on the thread that gathers them).
+    fn record(&mut self, call: Call) {
+        if let Some(tight) = &mut self.tight {
+            tight.record(call);
+            return;
         }
+        let cost = self.cost.saturating_add(footprint(&call));
+        if cost <= self.args {
+            self.cost = cost;
+            self.found.push(call);
+            return;
+        }
+        // From here on the order the calls came in decides what is kept:
+        // those listed are gone through in it, as they would have been.
+        let mut tight = Tight {
+            kept: Map::default(),
+            left: self.args,
+        };
+        std::mem::take(&mut self.found)
+            .into_iter()
+            .chain(once(call))
+            .for_each(|call| tight.record(call));
+        self.tight = Some(tight);
+    }
+}
+
+impl Shared<'_> {
+    /// The calls kept, in address order.
+    fn kept(self) -> Vec<Call> {
+        let mut found = match self.tight {
+            Some(tight) => tight.kept.into_values().collect(),
+            None => self.found,
+        };
+        // Stable, so that the records of an address stay in the order they
+        // came in, which they nearly are in already; then the richest of
+        // each address is kept, the first of those equally rich.
+        found.sort_by_key(|call| call.addr);
+        found.dedup_by(|later, first| {
+            let same = later.addr == first.addr;
+            if same && richness(later) > richness(first) {
+                std::mem::swap(later, first);
+            }
+            same
+        });
+        found
     }
 }
 
@@ -580,9 +692,13 @@ fn joins(
             Dest::Code(to) => Some(to),
             Dest::Slot { .. } => None,
         })
-        .filter(|&to| near.contains(&to))
-        .filter(|&to| to == entry || funcs.function(to).is_none())
-        .filter(|&to| memory.is_code(to));
+        .filter(|&to| near.contains(&to));
+    let mut jumps: Vec<u64> = jumps.collect();
+    // Each target once before it is looked up: loops and shared exits name
+    // the same few many times, and the searches were most of this.
+    jumps.sort_unstable();
+    jumps.dedup();
+    jumps.retain(|&to| (to == entry || funcs.function(to).is_none()) && memory.is_code(to));
     let pads = targets.pads.get(&entry).into_iter().flatten().copied();
     let mut joins: Vec<u64> = once(entry).chain(jumps).chain(pads).collect();
     joins.sort_unstable();
@@ -594,11 +710,11 @@ fn joins(
 struct Targets<'b> {
     bin: &'b Binary<'b>,
     /// Stub entry to the index of the import it jumps to.
-    stubs: HashMap<u64, usize>,
+    stubs: Map<u64, usize>,
     /// Function entry to its landing pads.
-    pads: HashMap<u64, Vec<u64>>,
+    pads: Map<u64, Vec<u64>>,
     /// Rebased slot address to internal target address (e.g., static-PIE GOT).
-    rebased: HashMap<u64, u64>,
+    rebased: Map<u64, u64>,
 }
 
 impl<'b> Targets<'b> {
@@ -608,7 +724,7 @@ impl<'b> Targets<'b> {
             .iter()
             .filter_map(|(&entry, &slot)| Some((entry, bin.import(slot)?.0)))
             .collect();
-        let mut pads: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut pads: Map<u64, Vec<u64>> = Map::default();
         for handler in &bin.handlers {
             pads.entry(handler.function).or_default().push(handler.addr);
         }
@@ -648,6 +764,20 @@ impl<'b> Targets<'b> {
         };
         Call { addr, target, args }
     }
+}
+
+/// `values` up to the last that is known, in a vector with room for no
+/// more: what [`Targets::resolve`] makes of a site's arguments. A tracker
+/// that reads them into a vector first leaves it a longer one to cut down,
+/// which the allocator moves: once for every call in the binary.
+pub(crate) fn known<const N: usize>(values: [Value; N]) -> Vec<Value> {
+    let known = values
+        .iter()
+        .rposition(|value| !matches!(value, Value::Unknown));
+    let known = known.map_or(0, |last| last.saturating_add(1));
+    let mut args = Vec::with_capacity(known);
+    args.extend(values.into_iter().take(known));
+    args
 }
 
 /// A site the tracker found, before its target is resolved against the
@@ -714,7 +844,7 @@ impl Step {
     }
 
     /// A syscall whose number register holds `number`, passing `args`.
-    pub(crate) fn syscall(len: u32, number: Val, args: impl Iterator<Item = Value>) -> Self {
+    pub(crate) fn syscall(len: u32, number: Val, args: Vec<Value>) -> Self {
         let number = match number {
             Val::Int(n) => Some(n),
             _ => None,
@@ -723,7 +853,7 @@ impl Step {
             len,
             Site {
                 raw: RawTarget::Syscall(number),
-                args: args.collect(),
+                args,
             },
         )
     }
