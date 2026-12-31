@@ -19,7 +19,7 @@ members = [".", "tools"]
 exclude = ["fuzz"]
 
 [dependencies]
-iced-x86 = { version = "1.22", default-features = false, features = ["decoder", "std", "instr_info"] }
+iced-x86 = { version = "1.23", default-features = false, features = ["decoder", "std", "instr_info"] }
 gimli = { version = "0.32", default-features = false, features = ["read", "std"] }
 
 [features]
