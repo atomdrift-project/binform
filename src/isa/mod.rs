@@ -1484,6 +1484,7 @@ mod tests {
                     extents: Vec::new(),
                     got,
                     rebased: Vec::new(),
+                    go: 0..0,
                 };
                 let mut decoder = Decoder::new(&image, arch);
                 for at in 0..buffer.len() {

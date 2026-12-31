@@ -47,7 +47,7 @@ impl<'a> Tracker<'a> for RiscV<'a> {
         if self.wide { 8 } else { 4 }
     }
 
-    fn begin(&mut self, code: &'a [u8], _start: u64) {
+    fn begin(&mut self, code: &'a [u8], _start: u64, _go: bool) {
         self.code = code;
     }
 
@@ -71,7 +71,7 @@ impl<'a> Tracker<'a> for RiscV<'a> {
             state.clear(10); // kernel returns in a0.
             return step;
         }
-        if let Some(step) = flow(state, &insn, 10..=17, CLOBBERED) {
+        if let Some(step) = flow(state, &insn, &[10, 11, 12, 13, 14, 15, 16, 17], CLOBBERED) {
             return step;
         }
         if insn.len == 2 {

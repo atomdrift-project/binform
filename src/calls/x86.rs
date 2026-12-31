@@ -2,31 +2,69 @@
 //! records the constants, addresses and stack stores a call or syscall
 //! sequence leaves, and reads the argument registers at the site.
 //!
-//! x86-64 follows the SysV convention: a call's arguments in `rdi`, `rsi`,
-//! `rdx`, `rcx`, `r8`, `r9`, a `syscall`'s number in `rax` and arguments in
-//! `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`. 32-bit code passes call arguments
+//! On x86-64 a call's arguments are where its [`Convention`] puts them, and
+//! a `syscall`'s number is in `rax` and its arguments in `rdi`, `rsi`,
+//! `rdx`, `r10`, `r8`, `r9`. 32-bit code passes call arguments
 //! on the stack, so only an `int 0x80` syscall (number in `eax`, arguments
 //! in `ebx`, `ecx`, `edx`, `esi`, `edi`, `ebp`) resolves its arguments.
 //!
 //! Registers are numbered as iced orders the 64-bit ones, `rax` to `r15`.
 
 use super::state::{State, Val};
-use super::{RawTarget, Site, Step, Tracker, Value, known};
+use super::{RawTarget, Site, Step, Tracker, known};
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
     OpAccess, OpKind, Register,
 };
 
-/// The value an argument in `register` carries.
-fn argument(state: &State<'_>, register: Register) -> Value {
-    reg_index(register).map_or(Value::Unknown, |r| state.value(r))
+/// The general registers, in iced's order.
+const AX: u32 = 0;
+const CX: u32 = 1;
+const DX: u32 = 2;
+const BX: u32 = 3;
+const SP: u32 = 4;
+const BP: u32 = 5;
+const SI: u32 = 6;
+const DI: u32 = 7;
+
+/// Where a call's arguments are, and which registers it may change.
+#[derive(Clone, Copy)]
+pub(crate) struct Convention {
+    args: &'static [u32],
+    clobbered: &'static [u32],
 }
 
-/// `rsp` (or `esp`): the fifth register in iced's order.
-const SP: u32 = 4;
+impl Convention {
+    /// 32-bit code passes arguments on the stack, which is not modelled.
+    pub(crate) const STACK: Self = Self {
+        args: &[],
+        clobbered: Self::SYSV.clobbered,
+    };
+    /// Unix: `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`.
+    pub(crate) const SYSV: Self = Self {
+        args: &[DI, SI, DX, CX, 8, 9],
+        clobbered: &[AX, CX, DX, SI, DI, 8, 9, 10, 11],
+    };
+    /// Windows and UEFI: `rcx`, `rdx`, `r8`, `r9`. `rsi` and `rdi` survive
+    /// a call.
+    pub(crate) const WINDOWS: Self = Self {
+        args: &[CX, DX, 8, 9],
+        clobbered: &[AX, CX, DX, 8, 9, 10, 11],
+    };
+    /// Go from 1.18 on: `rax`, `rbx`, `rcx`, `rdi`, `rsi`, `r8` to `r11`.
+    /// Only the stack and frame pointers survive a call.
+    const GO: Self = Self {
+        args: &[AX, BX, CX, DI, SI, 8, 9, 10, 11],
+        clobbered: &[AX, CX, DX, BX, SI, DI, 8, 9, 10, 11, 12, 13, 14, 15],
+    };
+}
 
 pub(crate) struct X86<'a> {
     bitness: u32,
+    /// The convention of the binary's platform, and that of the function
+    /// being walked.
+    platform: Convention,
+    convention: Convention,
     mode: Mode,
     /// Decodes the code being walked.
     decoder: Option<Decoder<'a>>,
@@ -34,9 +72,11 @@ pub(crate) struct X86<'a> {
 }
 
 impl X86<'_> {
-    pub(crate) fn new(bitness: u32) -> Self {
+    pub(crate) fn new(bitness: u32, platform: Convention) -> Self {
         Self {
             bitness,
+            platform,
+            convention: platform,
             mode: Mode {
                 full: if bitness == 64 { 8 } else { 4 },
             },
@@ -55,7 +95,12 @@ impl<'a> Tracker<'a> for X86<'a> {
         if self.bitness == 64 { 8 } else { 4 }
     }
 
-    fn begin(&mut self, code: &'a [u8], start: u64) {
+    fn begin(&mut self, code: &'a [u8], start: u64, go: bool) {
+        self.convention = if go && self.bitness == 64 {
+            Convention::GO
+        } else {
+            self.platform
+        };
         self.decoder = Some(Decoder::with_ip(
             self.bitness,
             code,
@@ -67,7 +112,7 @@ impl<'a> Tracker<'a> for X86<'a> {
     fn reset(&mut self) {}
 
     fn step(&mut self, state: &mut State<'_>, at: usize, addr: u64) -> Step {
-        use Register::{EAX, EBP, EBX, ECX, EDI, EDX, ESI, R8, R9, R10, RAX, RDI, RDX, RSI};
+        use Register::{EAX, RAX};
         let Some(decoder) = self.decoder.as_mut() else {
             return Step::stop(1);
         };
@@ -85,14 +130,12 @@ impl<'a> Tracker<'a> for X86<'a> {
         // A syscall reads the registers as they stand: its number register,
         // then its argument registers.
         let syscall = match insn.code() {
-            Code::Syscall if self.bitness == 64 => Some((RAX, [RDI, RSI, RDX, R10, R8, R9])),
-            Code::Int_imm8 if insn.immediate8() == 0x80 => {
-                Some((EAX, [EBX, ECX, EDX, ESI, EDI, EBP]))
-            }
+            Code::Syscall if self.bitness == 64 => Some((RAX, [DI, SI, DX, 10, 8, 9])),
+            Code::Int_imm8 if insn.immediate8() == 0x80 => Some((EAX, [BX, CX, DX, SI, DI, BP])),
             _ => None,
         };
         if let Some((nr, args)) = syscall {
-            let args = known(args.map(|r| argument(state, r)));
+            let args = known(state, &args);
             let step = Step::syscall(len, mode.reg(state, nr), args);
             // The kernel returns in the number register; `syscall` itself
             // leaves the return address in rcx and the flags in r11.
@@ -106,7 +149,6 @@ impl<'a> Tracker<'a> for X86<'a> {
 
         match insn.flow_control() {
             FlowControl::Call | FlowControl::IndirectCall => {
-                use Register::{R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI};
                 let raw = match insn.op0_kind() {
                     OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
                         RawTarget::Call(insn.near_branch_target())
@@ -118,15 +160,11 @@ impl<'a> Tracker<'a> for X86<'a> {
                     }
                     _ => RawTarget::Indirect,
                 };
-                let args = if self.bitness == 64 {
-                    known([RDI, RSI, RDX, RCX, R8, R9].map(|r| argument(state, r)))
-                } else {
-                    Vec::new()
-                };
-                // The SysV caller-saved registers, and the callee's frame
+                let args = known(state, self.convention.args);
+                // What the callee may change: registers, and its own frame
                 // below the stack pointer.
-                for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11] {
-                    mode.set(state, r, Val::Unknown);
+                for &r in self.convention.clobbered {
+                    state.clear(r);
                 }
                 state.forget_below_sp();
                 Step::site(len, Site { raw, args })

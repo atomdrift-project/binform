@@ -22,6 +22,7 @@
 
 use super::limits;
 use super::read::Reader;
+use std::ops::Range;
 
 const GO_1_2: u32 = 0xffff_fffb;
 const GO_1_16: u32 = 0xffff_fffa;
@@ -38,15 +39,38 @@ pub(super) const MAGICS: [u32; 4] = [GO_1_2, GO_1_16, GO_1_18, GO_1_20];
 /// table's section names it, so a magic number may have been overwritten;
 /// `big` is the file's byte order, for a table whose magic number does not
 /// say.
-pub(super) fn functions(
-    table: &[u8],
-    text: Option<u64>,
-    named: bool,
-    big: bool,
-) -> Vec<(u64, String)> {
+pub(super) fn functions(table: &[u8], text: Option<u64>, named: bool, big: bool) -> Functions {
     Table::new(table, text, named, big)
         .map(|table| table.functions())
         .unwrap_or_default()
+}
+
+/// What a function table lists.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Functions {
+    /// Every function as (entry, name), in entry order.
+    pub(super) list: Vec<(u64, String)>,
+    /// Whether the table is of Go 1.18 or later, whose compiler passes
+    /// arguments in registers on both x86-64 and `AArch64`. Go 1.17 did on
+    /// x86-64 alone, under the magic number 1.16 had.
+    registers: bool,
+    /// One past the last function's code, as the table states it.
+    end: u64,
+}
+
+impl Functions {
+    /// The code of the functions that take Go's register arguments. Empty
+    /// when they take none, and when they span less than half of the `code`
+    /// bytes the binary has: a table grafted onto other code does not change
+    /// how that code is read.
+    pub(super) fn register_code(&self, code: u64) -> Range<u64> {
+        match self.list.first() {
+            Some(&(first, _)) if self.registers && self.end.saturating_sub(first) >= code / 2 => {
+                first..self.end
+            }
+            _ => 0..0,
+        }
+    }
 }
 
 /// A function table whose header has been read: where its parts are.
@@ -63,6 +87,8 @@ pub(super) struct Table<'a> {
     entry_size: u8,
     /// What entries count from.
     base: u64,
+    /// Whether the layout is Go 1.18's or later.
+    registers: bool,
 }
 
 impl<'a> Table<'a> {
@@ -120,6 +146,7 @@ impl<'a> Table<'a> {
             records: if magic == GO_1_2 { 0 } else { functab },
             entry_size,
             base,
+            registers: !matches!(magic, GO_1_2 | GO_1_16),
         })
     }
 
@@ -140,15 +167,27 @@ impl<'a> Table<'a> {
     /// table cut short yields the functions before the cut. Every record
     /// may name the same long string: the table also ends where its names
     /// spend [`limits::NAME_BYTES`].
-    pub(super) fn functions(&self) -> Vec<(u64, String)> {
+    pub(super) fn functions(&self) -> Functions {
         let (mut last, mut names) = (0, limits::NAME_BYTES);
-        (0..self.count)
+        let list = (0..self.count)
             .map_while(|i| self.function(i))
             .take_while(|(entry, name)| {
                 names = names.saturating_sub(name.len());
                 names > 0 && std::mem::replace(&mut last, *entry) <= *entry
             })
-            .collect()
+            .collect();
+        // The pairs are followed by the address the code ends at.
+        let size = u64::from(self.entry_size);
+        let end = self
+            .count
+            .checked_mul(size.wrapping_mul(2))
+            .and_then(|at| self.r.uint(self.functab.checked_add(at)?, self.entry_size))
+            .map_or(0, |end| self.base.wrapping_add(end));
+        Functions {
+            list,
+            registers: self.registers,
+            end,
+        }
     }
 }
 
@@ -180,29 +219,47 @@ mod tests {
             (0x40_1010, "main.main".to_owned()),
             (0x40_1040, "main.f".to_owned()),
         ];
-        assert_eq!(functions(&table, Some(0x40_1000), false, false), both);
+        assert_eq!(functions(&table, Some(0x40_1000), false, false).list, both);
         // Go 1.18 and 1.19 lay it out the same under their own magic.
         let mut go_1_18 = table.clone();
         go_1_18[0] = 0xf0;
-        assert_eq!(functions(&go_1_18, Some(0x40_1000), false, false), both);
+        assert_eq!(
+            functions(&go_1_18, Some(0x40_1000), false, false).list,
+            both
+        );
         assert!(
-            functions(&table, None, false, false).is_empty(),
+            functions(&table, None, false, false).list.is_empty(),
             "no text start"
         );
+        // Its code ends at the sentinel; a table that covers little of the
+        // code, and one of an older layout, say nothing of how it is called.
+        let listed = functions(&table, Some(0x40_1000), false, false);
+        assert_eq!(listed.register_code(0x80), 0x40_1010..0x40_1050);
+        assert!(listed.register_code(0x82).is_empty(), "a grafted table");
         let cut = table.get(..0x80).unwrap_or_default();
-        assert_eq!(functions(cut, Some(0), false, false).len(), 1, "cut short");
+        assert_eq!(
+            functions(cut, Some(0), false, false).list.len(),
+            1,
+            "cut short"
+        );
 
         // garble's: the magic overwritten, the rest intact.
         let mut garbled = table.clone();
         garbled.splice(..4, [0xa6, 0xab, 0x7f, 0xcc]);
-        assert!(functions(&garbled, Some(0x40_1000), false, false).is_empty());
-        assert_eq!(functions(&garbled, Some(0x40_1000), true, false), both);
+        assert!(
+            functions(&garbled, Some(0x40_1000), false, false)
+                .list
+                .is_empty()
+        );
+        assert_eq!(functions(&garbled, Some(0x40_1000), true, false).list, both);
 
         if let Some(pad) = table.get_mut(4) {
             *pad = 1;
         }
         assert!(
-            functions(&table, Some(0x40_1000), true, false).is_empty(),
+            functions(&table, Some(0x40_1000), true, false)
+                .list
+                .is_empty(),
             "not a table"
         );
     }

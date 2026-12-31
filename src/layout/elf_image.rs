@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use super::elf::{self, Elf, Place};
 use super::read::{self, Reader};
 use super::{
-    Tables, bare, eh, file_range, go_seeds, gopclntab, import_table, limits, relocate, seed,
-    unwind_seeds,
+    Tables, bare, code_size, eh, file_range, go_seeds, gopclntab, import_table, limits, relocate,
+    seed, unwind_seeds,
 };
 use crate::isa::Memory;
 use crate::{Arch, Binary, Export, Format, Origin, Section, Segment, Slot};
@@ -108,6 +108,7 @@ fn image<'a>(bytes: &'a [u8], elf: &Elf, arch: Arch) -> Binary<'a> {
         .filter_map(|reloc| Some((reloc.offset, u64::try_from(reloc.addend?).ok()?)))
         .collect();
 
+    let mut go = 0..0;
     let mut seeds = Vec::new();
     if elf.entry != 0 {
         seeds.push(seed(elf.entry, Origin::Entry));
@@ -140,7 +141,9 @@ fn image<'a>(bytes: &'a [u8], elf: &Elf, arch: Arch) -> Binary<'a> {
     if let Some((_, sh)) = sections.find(".gopclntab") {
         let text = sections.find(".text").map(|(addr, _)| addr);
         let table = file_range(bytes, sh.offset, sh.size);
-        seeds.extend(go_seeds(gopclntab::functions(table, text, true, elf.big)));
+        let functions = gopclntab::functions(table, text, true, elf.big);
+        go = functions.register_code(code_size(&segments));
+        seeds.extend(go_seeds(functions.list));
     }
     let mut pads = eh::Pads::new(if elf.is_64 { 8 } else { 4 });
     let mut extents = Vec::new();
@@ -197,6 +200,7 @@ fn image<'a>(bytes: &'a [u8], elf: &Elf, arch: Arch) -> Binary<'a> {
         extents,
         got,
         rebased,
+        go,
         ..bare(Format::Elf, elf.entry, tables, slots)
     }
 }

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use super::pe::Pe;
 use super::read::Reader;
-use super::{Tables, bare, file_range, go_seeds, gopclntab, limits, seed};
+use super::{Tables, bare, code_size, file_range, go_seeds, gopclntab, limits, seed};
 use crate::isa::Memory;
 use crate::{Arch, Binary, Export, Format, Import, Origin, Section, Segment, Slot};
 
@@ -160,7 +160,8 @@ fn image<'a>(bytes: &'a [u8], pe: &Pe<'_>, arch: Arch, layout: Binary<'a>) -> Bi
     // Windows CE's set it for Thumb code only. Go's `windows/arm` port is
     // the exception: it emits A32 code under the ARMNT machine.
     let armnt = pe.machine == IMAGE_FILE_MACHINE_ARMNT;
-    let thumb = armnt && go.is_empty();
+    let thumb = armnt && go.list.is_empty();
+    let go_code = go.register_code(code_size(&segments));
     let code = |addr: u64| if thumb { addr | 1 } else { addr };
     let mut seeds = Vec::new();
     if pe.entry != 0 {
@@ -178,7 +179,7 @@ fn image<'a>(bytes: &'a [u8], pe: &Pe<'_>, arch: Arch, layout: Binary<'a>) -> Bi
             .into_iter()
             .map(|addr| seed(code(addr), Origin::Loader)),
     );
-    seeds.extend(go_seeds(go));
+    seeds.extend(go_seeds(go.list));
     let mut extents = Vec::new();
     match arch {
         Arch::Arm64 => seeds.extend(
@@ -211,6 +212,7 @@ fn image<'a>(bytes: &'a [u8], pe: &Pe<'_>, arch: Arch, layout: Binary<'a>) -> Bi
         segments,
         seeds,
         extents,
+        go: go_code,
         ..layout
     }
 }
@@ -221,7 +223,7 @@ fn image<'a>(bytes: &'a [u8], pe: &Pe<'_>, arch: Arch, layout: Binary<'a>) -> Bi
 /// first code section when the header leaves the text start to the loader.
 /// Sections may all map the same bytes: no more than `file_len` bytes are
 /// searched.
-fn go_functions(segments: &[Segment<'_>], file_len: usize) -> Vec<(u64, String)> {
+fn go_functions(segments: &[Segment<'_>], file_len: usize) -> gopclntab::Functions {
     let memory = Memory::new(segments);
     let text = segments
         .iter()
@@ -243,7 +245,7 @@ fn go_functions(segments: &[Segment<'_>], file_len: usize) -> Vec<(u64, String)>
         });
         for at in headers {
             if tried >= limits::GO_HEADERS {
-                return Vec::new();
+                return gopclntab::Functions::default();
             }
             tried = tried.saturating_add(1);
             let table = data.get(at..).unwrap_or_default();
@@ -258,7 +260,7 @@ fn go_functions(segments: &[Segment<'_>], file_len: usize) -> Vec<(u64, String)>
             }
         }
     }
-    Vec::new()
+    gopclntab::Functions::default()
 }
 
 #[cfg(test)]
@@ -286,7 +288,7 @@ mod tests {
             executable: false,
         }];
         let start = std::time::Instant::now();
-        assert!(go_functions(&segments, data.len()).is_empty());
+        assert!(go_functions(&segments, data.len()).list.is_empty());
         assert!(start.elapsed().as_secs() < 5);
     }
 }

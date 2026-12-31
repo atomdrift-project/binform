@@ -478,6 +478,9 @@ pub struct Binary<'a> {
     /// executable, whose slots hold zero in the file (a GOT slot that holds
     /// a jump table's address, in 32-bit PowerPC PIC code).
     pub(crate) rebased: Vec<(u64, u64)>,
+    /// The code whose functions pass arguments in the registers Go 1.18 and
+    /// later assigns, by the Go function table; empty in every other binary.
+    pub(crate) go: Range<u64>,
 }
 
 impl Binary<'_> {
@@ -536,6 +539,23 @@ impl Binary<'_> {
         self.sections.iter().filter(|s| s.mapped()).find_map(|s| {
             let delta = addr.wrapping_sub(s.addr);
             (delta < s.file_size).then(|| s.offset.wrapping_add(delta))
+        })
+    }
+
+    /// The code that passes arguments as Go 1.18 and later does, by the
+    /// binary's Go function table; empty when it has none. There a string is
+    /// two arguments, its address and its length, and a slice is three.
+    #[must_use]
+    pub const fn go_code(&self) -> &Range<u64> {
+        &self.go
+    }
+
+    /// The file's bytes mapped at `addr`, to the end of their segment.
+    #[must_use]
+    pub fn bytes_at(&self, addr: u64) -> Option<&[u8]> {
+        self.segments.iter().find_map(|segment| {
+            let from = usize::try_from(addr.checked_sub(segment.addr)?).ok()?;
+            segment.bytes.get(from..).filter(|bytes| !bytes.is_empty())
         })
     }
 

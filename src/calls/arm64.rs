@@ -10,7 +10,7 @@
 //! the stack pointer 31.
 //!
 //! The Linux AArch64 syscall ABI takes the number in `x8` and arguments in
-//! `x0..x5`; a call takes arguments in `x0..x7`.
+//! `x0..x5`; a call takes arguments in `x0..x7`, or from Go in `x0..x15`.
 
 use super::state::{State, Val, rev16, word};
 use super::{Step, Tracker, flow};
@@ -23,9 +23,23 @@ const CLOBBERED: &[u32] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 30,
 ];
 
+/// What a call from Go may change: every register but the stack pointer, the
+/// goroutine (`x28`) and the frame pointer (`x29`). No other survives one.
+const GO_CLOBBERED: &[u32] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 30,
+];
+/// The argument registers of a call.
+const ARGS: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7];
+/// Those of a call from Go.
+const GO_ARGS: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
 pub(crate) struct Arm64<'a> {
     decoder: Decoder<'a>,
     code: &'a [u8],
+    /// The argument registers of the function being walked, and what a call
+    /// in it may change.
+    convention: (&'static [u32], &'static [u32]),
 }
 
 impl<'a> Arm64<'a> {
@@ -33,6 +47,7 @@ impl<'a> Arm64<'a> {
         Self {
             decoder: Decoder::new(bin, crate::Arch::Arm64),
             code: &[],
+            convention: (ARGS, CLOBBERED),
         }
     }
 }
@@ -46,7 +61,12 @@ impl<'a> Tracker<'a> for Arm64<'a> {
         8
     }
 
-    fn begin(&mut self, code: &'a [u8], _start: u64) {
+    fn begin(&mut self, code: &'a [u8], _start: u64, go: bool) {
+        self.convention = if go {
+            (GO_ARGS, GO_CLOBBERED)
+        } else {
+            (ARGS, CLOBBERED)
+        };
         self.code = code;
     }
 
@@ -73,7 +93,8 @@ impl<'a> Tracker<'a> for Arm64<'a> {
             state.clear(0); // the kernel returns in x0.
             return step;
         }
-        if let Some(step) = flow(state, &insn, 0..=7, CLOBBERED) {
+        let (args, clobbered) = self.convention;
+        if let Some(step) = flow(state, &insn, args, clobbered) {
             return step;
         }
         track(state, w, addr);
@@ -163,6 +184,13 @@ fn track(state: &mut State<'_>, w: u32, addr: u64) {
         set_zr(state, rd, sized(zr(state, w >> 16 & 0x1f), sf));
         return;
     }
+    // ORR (immediate) of the zero register: `mov Rd, #imm`, for a constant
+    // that is a repeated run of ones. Rd is the stack pointer, not zero.
+    if w & 0x7f80_03e0 == 0x3200_03e0 {
+        let value = bitmask(w).map_or(Val::Unknown, Val::Int);
+        state.set(rd, sized(value, sf));
+        return;
+    }
     // REV16: `sf 1 0 11010110 00000 000001 Rn Rd`.
     if w & 0x7fff_fc00 == 0x5ac0_0400 {
         let value = match zr(state, rn) {
@@ -196,6 +224,28 @@ fn track(state: &mut State<'_>, w: u32, addr: u64) {
     } else {
         set_zr(state, rd, Val::Unknown);
     }
+}
+
+/// The constant a logical immediate instruction encodes, over 64 bits: a run
+/// of ones, rotated right within an element of 2 to 64 bits, repeated. `None`
+/// for a reserved encoding.
+fn bitmask(w: u32) -> Option<u64> {
+    let (n, rotate, ones) = (w >> 22 & 1, w >> 16 & 0x3f, w >> 10 & 0x3f);
+    // The element's size is the highest bit set of `N:NOT(imms)`.
+    let size = 1_u32 << (n << 6 | !ones & 0x3f).checked_ilog2()?;
+    let ones = ones & size.wrapping_sub(1);
+    // One bit is no element, and a run of ones fills none.
+    if size < 2 || ones == size.wrapping_sub(1) {
+        return None;
+    }
+    let mut value = (2_u64 << ones).wrapping_sub(1);
+    let mut width = size;
+    // Repeated first, a rotation of the whole is one of each element.
+    while width < 64 {
+        value |= value << width;
+        width = width.wrapping_mul(2);
+    }
+    Some(value.rotate_right(rotate & size.wrapping_sub(1)))
 }
 
 /// How a load or store addresses memory and writes its base back.

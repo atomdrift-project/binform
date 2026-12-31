@@ -46,7 +46,7 @@ impl<'a> Tracker<'a> for Mips<'a> {
         if self.wide { 8 } else { 4 }
     }
 
-    fn begin(&mut self, code: &'a [u8], _start: u64) {
+    fn begin(&mut self, code: &'a [u8], _start: u64, _go: bool) {
         self.code = code;
     }
 
@@ -85,7 +85,11 @@ impl<'a> Tracker<'a> for Mips<'a> {
         {
             track(state, slot, self.wide);
         }
-        let call_args = if self.wide { 4..=11 } else { 4..=7 };
+        let call_args: &[u32] = if self.wide {
+            &[4, 5, 6, 7, 8, 9, 10, 11]
+        } else {
+            &[4, 5, 6, 7]
+        };
         if let Some(step) = flow(state, &insn, call_args, CLOBBERED) {
             return step;
         }

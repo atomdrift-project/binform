@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use super::macho::{self, MachO};
 use super::read::{self, Reader};
 use super::{
-    Error, Tables, bare, eh, file_range, go_seeds, gopclntab, import_table, limits, relocate, seed,
-    unwind_seeds,
+    Error, Tables, bare, code_size, eh, file_range, go_seeds, gopclntab, import_table, limits,
+    relocate, seed, unwind_seeds,
 };
 use crate::isa::Memory;
 use crate::{Arch, Binary, Export, Format, Origin, Section, Segment, Slot};
@@ -92,6 +92,7 @@ fn image<'a>(bytes: &'a [u8], macho: &MachO, arch: Arch) -> Binary<'a> {
         .collect();
     slots.extend(self::slots(macho));
 
+    let mut go = 0..0;
     let mut seeds = Vec::new();
     if macho.entry != 0 {
         seeds.push(seed(macho.entry, Origin::Entry));
@@ -116,7 +117,9 @@ fn image<'a>(bytes: &'a [u8], macho: &MachO, arch: Arch) -> Binary<'a> {
     if let Some(section) = macho.section("__gopclntab") {
         let text = macho.section("__text").map(|section| section.addr);
         let table = file_range(bytes, section.offset, section.size);
-        seeds.extend(go_seeds(gopclntab::functions(table, text, true, false)));
+        let functions = gopclntab::functions(table, text, true, false);
+        go = functions.register_code(code_size(&segments));
+        seeds.extend(go_seeds(functions.list));
     }
     // Stubs: each jumps through the symbol pointer its index names. Every
     // stub section may claim the address space: all share one bound.
@@ -153,6 +156,7 @@ fn image<'a>(bytes: &'a [u8], macho: &MachO, arch: Arch) -> Binary<'a> {
         seeds,
         handlers: pads.handlers,
         extents,
+        go,
         ..bare(Format::MachO, macho.entry, tables, slots)
     }
 }

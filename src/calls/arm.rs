@@ -54,7 +54,7 @@ impl<'a> Tracker<'a> for Arm<'a> {
         4
     }
 
-    fn begin(&mut self, code: &'a [u8], _start: u64) {
+    fn begin(&mut self, code: &'a [u8], _start: u64, _go: bool) {
         self.code = code;
     }
 
@@ -116,7 +116,7 @@ impl<'a> Tracker<'a> for Arm<'a> {
             state.clear(0);
             return step;
         }
-        if let Some(step) = flow(state, &insn, 0..=3, CLOBBERED) {
+        if let Some(step) = flow(state, &insn, &[0, 1, 2, 3], CLOBBERED) {
             return step;
         }
 

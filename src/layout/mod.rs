@@ -106,7 +106,18 @@ fn bare<'a>(format: Format, entry: u64, tables: Tables, slots: Vec<Slot>) -> Bin
         extents: Vec::new(),
         got: None,
         rebased: Vec::new(),
+        go: 0..0,
     }
+}
+
+/// The bytes of code `segments` map.
+fn code_size(segments: &[crate::Segment<'_>]) -> u64 {
+    segments
+        .iter()
+        .filter(|segment| segment.executable)
+        .fold(0, |size, segment| {
+            size.saturating_add(segment.bytes.len() as u64)
+        })
 }
 
 /// `len` bytes at file offset `offset`, cut short at the end of the file.

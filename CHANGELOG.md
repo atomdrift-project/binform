@@ -4,6 +4,18 @@ Notable changes to binform. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Features
+
+- Calls in Go 1.18 and later binaries now read Go's own argument registers, on x86-64 and AArch64; `Binary::go_code` gives the code that uses them.
+- `Binary::bytes_at` reads the file's bytes at a mapped address.
+
+### Fixes
+
+- Calls in x86-64 PE files now read the Windows argument registers (`rcx`, `rdx`, `r8`, `r9`) instead of the Unix ones.
+- AArch64 constants moved with a logical immediate (`mov x0, #6`) are now tracked.
+
 ## [1.0.1] - 2026-12-22
 
 ### Security

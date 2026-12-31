@@ -38,6 +38,7 @@ fn image(arch: Arch, segments: Vec<Segment<'_>>, seeds: Vec<Seed>) -> Binary<'_>
         extents: Vec::new(),
         got: None,
         rebased: Vec::new(),
+        go: 0..0,
     }
 }
 

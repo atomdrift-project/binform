@@ -47,6 +47,7 @@ fn image(arch: Arch, base: u64, bytes: Vec<u8>) -> Binary<'static> {
         extents: Vec::new(),
         got: None,
         rebased: Vec::new(),
+        go: 0..0,
     }
 }
 
@@ -642,6 +643,75 @@ fn arm64_zero_register() {
     );
 }
 
+/// `mov` of a run of ones, rotated and repeated, is a logical immediate.
+#[test]
+fn arm64_bitmask_immediates() {
+    let (_, calls) = walk(
+        Arch::Arm64,
+        0x1000,
+        0x1000,
+        code(&[
+            0xb27f07e0, // mov   x0, #6
+            0xb200f3e1, // mov   x1, #0x5555555555555555
+            0x32185fe2, // mov   w2, #0xffffff00
+            0xb2420fe3, // mov   x3, #0xc000000000000003
+            0x32009fe4, // mov   w4, #0x00ff00ff
+            0xb24003e5, // mov   x5, #1
+            0xd2800808, // mov   x8, #64
+            0xd4000001, // svc   #0
+            0xd65f03c0, // ret
+        ]),
+    );
+    let values = [
+        6,
+        0x5555_5555_5555_5555,
+        0xffff_ff00,
+        0xc000_0000_0000_0003,
+        0x00ff_00ff,
+        1,
+    ];
+    assert_eq!(syscall(&calls).args, values.map(Value::Int));
+}
+
+/// The same code, called as Unix, Windows and Go call it. A second call sees
+/// nothing the first may have changed.
+#[test]
+fn x86_64_calling_conventions() {
+    #[rustfmt::skip]
+    let mut bin = image(Arch::X86_64, 0x1000, vec![
+        0xb8, 0x07, 0x00, 0x00, 0x00,       // mov  eax, 7
+        0xbb, 0x06, 0x00, 0x00, 0x00,       // mov  ebx, 6
+        0xb9, 0x05, 0x00, 0x00, 0x00,       // mov  ecx, 5
+        0xbf, 0x04, 0x00, 0x00, 0x00,       // mov  edi, 4
+        0xba, 0x03, 0x00, 0x00, 0x00,       // mov  edx, 3
+        0x41, 0xb8, 0x09, 0x00, 0x00, 0x00, // mov  r8d, 9
+        0xe8, 0x00, 0x00, 0x00, 0x00,       // call +0
+        0xe8, 0x00, 0x00, 0x00, 0x00,       // call +0
+        0xc3,                               // ret
+    ]);
+    let known = |bin: &Binary<'_>| -> Vec<Vec<Option<u64>>> {
+        let value = |value: &Value| match value {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        };
+        calls(bin, &one(0x1000, 0x100, Vec::new()))
+            .iter()
+            .map(|call| call.args.iter().map(value).collect())
+            .collect()
+    };
+    let unix = vec![Some(4), None, Some(3), Some(5), Some(9)];
+    assert_eq!(known(&bin), [unix.clone(), vec![]]);
+    bin.format = crate::Format::Pe;
+    assert_eq!(known(&bin), [vec![Some(5), Some(3), Some(9)], vec![]]);
+    // Go's is the same on every system, for its own functions only.
+    bin.go = 0x1000..0x1100;
+    let go = vec![Some(7), Some(6), Some(5), Some(4), None, Some(9)];
+    assert_eq!(known(&bin), [go, vec![]]);
+    bin.format = crate::Format::Elf;
+    bin.go = 0x2000..0x3000;
+    assert_eq!(known(&bin), [unix, vec![]]);
+}
+
 /// A call through an import's slot, through another slot of the same
 /// import, and through a stub that only jumps through the slot, each reaches
 /// the import; a call through any other slot has no known target.
@@ -1228,4 +1298,44 @@ fn calls_listed_are_kept_as_those_decided_one_by_one() {
         assert_eq!(shared.tight.is_some(), all > args, "{args}");
         assert_eq!(shared.kept(), expected, "{args}");
     }
+}
+
+/// Whether `value` is a pointer to bytes that start with `text`.
+fn points_to(value: &Value, text: &str) -> bool {
+    matches!(value, Value::Mem { addr: Some(_), bytes }
+        if bytes.iter().copied().take(text.len()).eq(text.bytes().map(Some)))
+}
+
+/// Windows passes `RegOpenKeyExA(key, "...\\Run", 0, access)` in `rcx`,
+/// `rdx`, `r8` and `r9`.
+#[test]
+fn fixture_win64_arguments() {
+    fixture("clipper-win64", |bin, calls| {
+        let to = |name: &str| {
+            let call = calls.iter().find(
+                |call| matches!(call.target, Target::Import(i) if bin.imports()[i].name == name),
+            );
+            &call.unwrap_or_else(|| panic!("no call of {name}")).args
+        };
+        let open = to("RegOpenKeyExA");
+        assert!(points_to(&open[1], "Software\\Microsoft\\Windows\\Cu"));
+        assert_eq!(open[2..], [Value::Int(0), Value::Int(2)]);
+        let set = to("RegSetValueExA");
+        assert!(points_to(&set[1], "WindowsUpdateSvc\0"));
+        assert_eq!(set[2..], [Value::Int(0), Value::Int(1)]);
+    });
+}
+
+/// Go passes a string's address and length in `rax` and `rbx`, also in a
+/// binary whose function table garble marked as no Go version's.
+#[test]
+fn fixture_garbled_go_arguments() {
+    fixture("go-garble-watchdog", |bin, calls| {
+        assert!(!bin.go_code().is_empty());
+        let text = "failed to get system page size";
+        assert!(calls.iter().any(|call| {
+            matches!(&call.args[..], [at, Value::Int(len), ..]
+                if *len == text.len() as u64 && points_to(at, text))
+        }));
+    });
 }

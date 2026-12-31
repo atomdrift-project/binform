@@ -34,11 +34,10 @@ mod x86;
 
 use crate::hash::{Map, Set};
 use crate::isa::{Flow, Insn, Memory};
-use crate::{Arch, Binary, Dest, Function, Recovery, RefKind};
+use crate::{Arch, Binary, Dest, Format, Function, Recovery, RefKind};
 use state::{State, Val};
 use std::collections::hash_map::Entry;
 use std::iter::once;
-use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -168,8 +167,16 @@ fn walked(bin: &Binary<'_>, funcs: &Recovery, spread: Option<Spread<'_>>) -> Vec
         return Vec::new();
     };
     match arch {
-        Arch::X86 => run(bin, arch, funcs, spread, || x86::X86::new(32)),
-        Arch::X86_64 => run(bin, arch, funcs, spread, || x86::X86::new(64)),
+        Arch::X86 => run(bin, arch, funcs, spread, || {
+            x86::X86::new(32, x86::Convention::STACK)
+        }),
+        Arch::X86_64 => {
+            let platform = match bin.format {
+                Format::Pe => x86::Convention::WINDOWS,
+                Format::Elf | Format::MachO => x86::Convention::SYSV,
+            };
+            run(bin, arch, funcs, spread, || x86::X86::new(64, platform))
+        }
         Arch::Arm => run(bin, arch, funcs, spread, || arm::Arm::new(bin)),
         Arch::Arm64 => run(bin, arch, funcs, spread, || arm64::Arm64::new(bin)),
         Arch::RiscV32 | Arch::RiscV64 => {
@@ -194,8 +201,9 @@ pub(crate) trait Tracker<'a> {
     fn sp(&self) -> u32;
     /// Bytes in a pointer.
     fn pointer(&self) -> u8;
-    /// Start walking `code`, which is mapped at `start`.
-    fn begin(&mut self, code: &'a [u8], start: u64);
+    /// Start walking a function's `code`, which is mapped at `start`. `go`
+    /// says the function passes arguments as Go does.
+    fn begin(&mut self, code: &'a [u8], start: u64, go: bool);
     /// Control may arrive here from elsewhere: forget any state carried
     /// from the instructions before.
     fn reset(&mut self);
@@ -630,7 +638,8 @@ fn walk<'a, T: Tracker<'a>>(
         .map_or(span.as_slice(), Vec::as_slice);
     let mut runs = runs.iter().copied().peekable();
     let linear = funcs.linear.binary_search(&function.entry).is_ok();
-    tracker.begin(code, start);
+    let go = targets.bin.go.contains(&function.entry);
+    tracker.begin(code, start, go);
     let mut state = State::new(memory, tracker.sp(), tracker.pointer());
     let mut addr = start;
     // Whether the walk came to `addr` from the instruction before it.
@@ -784,17 +793,16 @@ impl<'b> Targets<'b> {
     }
 }
 
-/// `values` up to the last that is known, in a vector with room for no
-/// more: what [`Targets::resolve`] makes of a site's arguments. A tracker
-/// that reads them into a vector first leaves it a longer one to cut down,
-/// which the allocator moves: once for every call in the binary.
-pub(crate) fn known<const N: usize>(values: [Value; N]) -> Vec<Value> {
-    let known = values
-        .iter()
-        .rposition(|value| !matches!(value, Value::Unknown));
-    let known = known.map_or(0, |last| last.saturating_add(1));
-    let mut args = Vec::with_capacity(known);
-    args.extend(values.into_iter().take(known));
+/// The values the registers `regs` carry, up to the last that is known, in a
+/// vector with room for no more: what [`Targets::resolve`] makes of a site's
+/// arguments. A tracker that reads them into a vector first leaves it a
+/// longer one to cut down, which the allocator moves: once for every call in
+/// the binary.
+pub(crate) fn known(state: &State<'_>, regs: &[u32]) -> Vec<Value> {
+    let last = regs.iter().rposition(|&r| state.get(r) != Val::Unknown);
+    let regs = last.and_then(|last| regs.get(..=last)).unwrap_or_default();
+    let mut args = Vec::with_capacity(regs.len());
+    args.extend(regs.iter().map(|&r| state.value(r)));
     args
 }
 
@@ -885,7 +893,7 @@ impl Step {
 pub(crate) fn flow(
     state: &mut State<'_>,
     insn: &Insn,
-    args: RangeInclusive<u32>,
+    args: &[u32],
     clobbered: &[u32],
 ) -> Option<Step> {
     let raw = match insn.flow {
@@ -910,7 +918,7 @@ pub(crate) fn flow(
     };
     let site = Site {
         raw,
-        args: args.map(|r| state.value(r)).collect(),
+        args: known(state, args),
     };
     for &reg in clobbered {
         state.clear(reg);
