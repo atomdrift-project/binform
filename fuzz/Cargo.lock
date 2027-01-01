@@ -10,7 +10,7 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
 name = "binform"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "gimli",
  "iced-x86",
@@ -77,9 +77,9 @@ dependencies = [
 
 [[package]]
 name = "iced-x86"
-version = "1.22.0"
+version = "1.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c23ad4d19dca41180e835ef6fbd2c1ee655777eca086ad80dd517e0513322879"
+checksum = "54b389cfaf8a09a1bade7afc0e6d4dbdc21bbfe81302fe812457ad16db1de8f0"
 dependencies = [
  "lazy_static",
 ]

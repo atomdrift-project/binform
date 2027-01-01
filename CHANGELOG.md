@@ -4,17 +4,25 @@ Notable changes to binform. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.0] - 2027-01-01
 
 ### Features
 
-- Calls in Go 1.18 and later binaries now read Go's own argument registers, on x86-64 and AArch64; `Binary::go_code` gives the code that uses them.
-- `Binary::bytes_at` reads the file's bytes at a mapped address.
+- `recover_stated` accepts functions a binary already lists, such as Go's own table, instead of rediscovering them the hard way.
+- `Presweep` lets idle threads recover functions ahead of time; the answer is identical no matter who shows up to help.
+- `calls_in_pieces` splits the call walk across your threads and returns exactly what the single-threaded walk does.
+- `Binary::go_code` says which code passes arguments the Go way, where one string is two arguments.
+- `Binary::bytes_at` returns the file's bytes mapped at an address.
 
 ### Fixes
 
-- Calls in x86-64 PE files now read the Windows argument registers (`rcx`, `rdx`, `r8`, `r9`) instead of the Unix ones.
-- AArch64 constants moved with a logical immediate (`mov x0, #6`) are now tracked.
+- Calls in Go 1.18 and later binaries now read Go's own argument registers, on x86-64 and AArch64.
+- Calls in x86-64 PE files now read the registers Windows uses; we had been reading the Unix ones.
+- AArch64 constants moved with a logical immediate, such as `mov x0, #6`, are now tracked.
+
+### Optimizations
+
+- Address tables traded SipHash for one randomly keyed multiplication; hostile files still cannot pick their buckets.
 
 ## [1.0.1] - 2026-12-22
 
